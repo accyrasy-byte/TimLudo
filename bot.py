@@ -28,7 +28,7 @@ def mention(user) -> str:
 
 
 def make_prizes() -> list[str]:
-    prizes = ["🧸 Мишка"] * 19 + ["🌹 Роза"] * 4 + ["💐 Букет"] + ["🖼 NFT"]
+    prizes = ["🧸 Мишка"] * 20 + ["🌹 Роза"] * 4 + ["💐 Букет"]
     random.shuffle(prizes)
     return prizes
 
