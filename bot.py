@@ -22,9 +22,18 @@ PRIZE_GIVER = "@Tlmoxa01"  # кого тегает бот при выбитом 
 ADMIN_IDS = {
     int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x
 }
-JACKPOT_VALUE = 64   # значение 🎰 для 777
 MAX_CELLS = 25
 SETTINGS_FILE = "settings.json"
+
+# Значение 🎰 -> режим (у каждой комбинации свои настройки в админ-панели)
+# 64 = 777, 43 = три лимона, 22 = три винограда, 1 = три BAR
+COMBOS = {64: "jackpot", 43: "lemon", 22: "grapes", 1: "bar"}
+MODE_TITLES = {
+    "jackpot": "Джекпот 777",
+    "lemon": "Три лимона",
+    "grapes": "Три винограда",
+    "bar": "Три BAR",
+}
 # ===============================================
 
 bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -34,17 +43,26 @@ PRIV = F.chat.type == "private"
 ADM = F.from_user.id.in_(ADMIN_IDS)
 
 # ---------- настройки (меняются в админ-панели) ----------
-settings = {"cells": 3, "prizes": [["🧸 Мишка", 1]]}
+settings = {
+    "jackpot": {"cells": 25, "prizes": [["🧸 Мишка", 25]]},
+    "lemon": {"cells": 3, "prizes": [["🧸 Мишка", 1]]},
+    "grapes": {"cells": 3, "prizes": [["🧸 Мишка", 1]]},
+    "bar": {"cells": 3, "prizes": [["🧸 Мишка", 1]]},
+}
 
 
 def load_settings():
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
             data = json.load(f)
-        settings["cells"] = int(data["cells"])
-        settings["prizes"] = [[str(n), int(c)] for n, c in data["prizes"]]
     except Exception:
-        pass
+        return
+    for mode in settings:
+        try:
+            settings[mode]["cells"] = int(data[mode]["cells"])
+            settings[mode]["prizes"] = [[str(n), int(c)] for n, c in data[mode]["prizes"]]
+        except Exception:
+            pass
 
 
 def save_settings():
@@ -55,19 +73,20 @@ def save_settings():
         pass
 
 
-def total_prizes() -> int:
-    return sum(c for _, c in settings["prizes"])
+def total_prizes(mode: str) -> int:
+    return sum(c for _, c in settings[mode]["prizes"])
 
 
 def mention(user) -> str:
     return f'<a href="tg://user?id={user.id}">{html.escape(user.full_name)}</a>'
 
 
-def make_cells() -> list:
+def make_cells(mode: str) -> list:
+    cfg = settings[mode]
     cells = []
-    for name, count in settings["prizes"]:
+    for name, count in cfg["prizes"]:
         cells += [name] * count
-    cells += [None] * (settings["cells"] - len(cells))  # None = пустая ячейка
+    cells += [None] * (cfg["cells"] - len(cells))  # None = пустая ячейка
     random.shuffle(cells)
     return cells
 
@@ -80,7 +99,7 @@ def msg_link(chat, message_id: int) -> str | None:
     return None
 
 
-# ================== ДЖЕКПОТ 777 ==================
+# ================== ИГРА В ГРУППЕ ==================
 games: dict[str, dict] = {}
 
 
@@ -90,27 +109,37 @@ async def on_slot(message: Message):
         return
     if message.forward_origin is not None:
         return
-    if message.dice.value != JACKPOT_VALUE:
+    mode = COMBOS.get(message.dice.value)
+    if not mode:  # остальные комбинации не работают
         return
+    combo_name = MODE_TITLES[mode]
 
     game_id = uuid.uuid4().hex[:8]
-    cells = make_cells()
-    games[game_id] = {"owner": message.from_user.id, "cells": cells}
+    cells = make_cells(mode)
+    games[game_id] = {"owner": message.from_user.id, "cells": cells, "combo": combo_name}
 
     kb = InlineKeyboardBuilder()
     for i in range(len(cells)):
         kb.button(text="🎁", callback_data=f"pick:{game_id}:{i}")
     kb.adjust(5)
 
+    if mode == "jackpot":
+        head = (
+            f"🎰 <b>Д Ж Е К П О Т</b> 🎰\n\n"
+            f"<blockquote>🔥 <b>ДЖЕКПОТ, ПОЗДРАВЛЯЮ</b> {mention(message.from_user)}!</blockquote>"
+        )
+    else:
+        head = (
+            f"🎰 <b>{combo_name.upper()}</b> 🎰\n\n"
+            f"<blockquote>🔥 <b>ПОЗДРАВЛЯЮ</b> {mention(message.from_user)}!</blockquote>"
+        )
     await message.reply(
-        f"🎰 <b>Д Ж Е К П О Т</b> 🎰\n\n"
-        f"<blockquote>🔥 <b>ДЖЕКПОТ, ПОЗДРАВЛЯЮ</b> {mention(message.from_user)}!</blockquote>\n\n"
-        f"<i>Выбери одну из {len(cells)} ячеек и забери свой приз</i> 👇",
+        f"{head}\n\n<i>Выбери одну из {len(cells)} ячеек и забери свой приз</i> 👇",
         reply_markup=kb.as_markup(),
     )
 
 
-async def notify_admins(call: CallbackQuery, prize: str):
+async def notify_admins(call: CallbackQuery, prize: str, combo: str):
     user = call.from_user
     uname = f"@{user.username}" if user.username else "нет username"
     chat = call.message.chat
@@ -119,6 +148,7 @@ async def notify_admins(call: CallbackQuery, prize: str):
         "<b>Заявка на выдачу</b>\n\n"
         f"<blockquote><b>Игрок:</b> {mention(user)} ({html.escape(uname)})\n"
         f"<b>ID:</b> <code>{user.id}</code>\n"
+        f"<b>Комбинация:</b> {html.escape(combo)}\n"
         f"<b>Приз:</b> {html.escape(prize)}\n"
         f"<b>Чат:</b> {html.escape(chat.title or str(chat.id))}</blockquote>"
     )
@@ -141,7 +171,7 @@ async def on_pick(call: CallbackQuery):
         await call.answer("Игра устарела или уже сыграна.", show_alert=True)
         return
     if call.from_user.id != game["owner"]:
-        await call.answer("Это не твой джекпот 😉", show_alert=True)
+        await call.answer("Это не твой приз 😉", show_alert=True)
         return
 
     prize = game["cells"][int(idx)]
@@ -158,7 +188,7 @@ async def on_pick(call: CallbackQuery):
             f"<blockquote>{mention(call.from_user)} выбил: <b><u>{html.escape(prize)}</u></b></blockquote>\n\n"
             f"🔔 {PRIZE_GIVER}, <i>выдай приз!</i> 🎁"
         )
-        await notify_admins(call, prize)
+        await notify_admins(call, prize, game["combo"])
     await call.answer()
 
 
@@ -168,31 +198,55 @@ class Edit(StatesGroup):
     prize = State()
 
 
-def settings_text() -> str:
-    prizes = "\n".join(
-        f"{html.escape(n)} × {c}" for n, c in settings["prizes"]
-    ) or "<i>нет призов</i>"
-    empty = settings["cells"] - total_prizes()
+def main_text() -> str:
+    lines = []
+    for mode, title in MODE_TITLES.items():
+        cfg = settings[mode]
+        lines.append(
+            f"<b>{title}:</b> {cfg['cells']} ячеек, призов: {total_prizes(mode)}"
+        )
     return (
         "<b>Панель управления</b>\n\n"
-        f"<blockquote><b>Ячеек:</b> {settings['cells']}\n<b>Пустых:</b> {empty}</blockquote>\n\n"
-        f"<b>Призы:</b>\n<blockquote>{prizes}</blockquote>"
+        "<blockquote>" + "\n".join(lines) + "</blockquote>\n\n"
+        "<i>Выбери раздел для настройки</i>"
     )
 
 
-def menu_kb():
+def main_kb():
     kb = InlineKeyboardBuilder()
-    kb.button(text="Количество ячеек", callback_data="adm:cells")
-    kb.button(text="Добавить приз", callback_data="adm:add")
-    kb.button(text="Удалить приз", callback_data="adm:del")
-    kb.button(text="Очистить все призы", callback_data="adm:clear")
+    for mode, title in MODE_TITLES.items():
+        kb.button(text=title, callback_data=f"adm:m:{mode}")
     kb.adjust(1)
     return kb.as_markup()
 
 
-def cancel_kb():
+def mode_text(mode: str) -> str:
+    cfg = settings[mode]
+    prizes = "\n".join(
+        f"{html.escape(n)} × {c}" for n, c in cfg["prizes"]
+    ) or "<i>нет призов</i>"
+    empty = cfg["cells"] - total_prizes(mode)
+    return (
+        f"<b>{MODE_TITLES[mode]}</b>\n\n"
+        f"<blockquote><b>Ячеек:</b> {cfg['cells']}\n<b>Пустых:</b> {empty}</blockquote>\n\n"
+        f"<b>Призы:</b>\n<blockquote>{prizes}</blockquote>"
+    )
+
+
+def mode_kb(mode: str):
     kb = InlineKeyboardBuilder()
-    kb.button(text="Отмена", callback_data="adm:menu")
+    kb.button(text="Количество ячеек", callback_data=f"adm:cells:{mode}")
+    kb.button(text="Добавить приз", callback_data=f"adm:add:{mode}")
+    kb.button(text="Удалить приз", callback_data=f"adm:del:{mode}")
+    kb.button(text="Очистить все призы", callback_data=f"adm:clear:{mode}")
+    kb.button(text="Назад", callback_data="adm:menu")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def cancel_kb(mode: str):
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Отмена", callback_data=f"adm:m:{mode}")
     return kb.as_markup()
 
 
@@ -200,7 +254,7 @@ def cancel_kb():
 @dp.message(Command("admin"), PRIV, ADM)
 async def adm_start(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer(settings_text(), reply_markup=menu_kb())
+    await message.answer(main_text(), reply_markup=main_kb())
 
 
 @dp.message(CommandStart(), PRIV)
@@ -211,55 +265,70 @@ async def non_admin_start(message: Message):
 @dp.callback_query(F.data == "adm:menu", ADM)
 async def adm_menu(call: CallbackQuery, state: FSMContext):
     await state.clear()
-    await call.message.edit_text(settings_text(), reply_markup=menu_kb())
+    await call.message.edit_text(main_text(), reply_markup=main_kb())
     await call.answer()
 
 
-@dp.callback_query(F.data == "adm:cells", ADM)
+@dp.callback_query(F.data.startswith("adm:m:"), ADM)
+async def adm_mode(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    mode = call.data.split(":")[2]
+    await call.message.edit_text(mode_text(mode), reply_markup=mode_kb(mode))
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("adm:cells:"), ADM)
 async def adm_cells(call: CallbackQuery, state: FSMContext):
+    mode = call.data.split(":")[2]
+    await state.update_data(mode=mode)
     await state.set_state(Edit.cells)
+    low = max(1, total_prizes(mode))
     await call.message.edit_text(
-        "<b>Количество ячеек</b>\n\n"
-        f"<blockquote><i>Отправь число от {max(1, total_prizes())} до {MAX_CELLS}.\n"
-        f"Сейчас: {settings['cells']}. Ячейки без приза будут пустыми.</i></blockquote>",
-        reply_markup=cancel_kb(),
+        f"<b>{MODE_TITLES[mode]}: количество ячеек</b>\n\n"
+        f"<blockquote><i>Отправь число от {low} до {MAX_CELLS}.\n"
+        f"Сейчас: {settings[mode]['cells']}. Ячейки без приза будут пустыми.</i></blockquote>",
+        reply_markup=cancel_kb(mode),
     )
     await call.answer()
 
 
 @dp.message(Edit.cells, PRIV, ADM)
 async def adm_cells_input(message: Message, state: FSMContext):
+    mode = (await state.get_data()).get("mode", "jackpot")
     try:
         n = int((message.text or "").strip())
     except ValueError:
         await message.answer("<b>Нужно целое число</b>")
         return
-    if n < max(1, total_prizes()) or n > MAX_CELLS:
+    low = max(1, total_prizes(mode))
+    if n < low or n > MAX_CELLS:
         await message.answer(
-            f"<b>Допустимо от {max(1, total_prizes())} до {MAX_CELLS}</b>\n"
+            f"<b>Допустимо от {low} до {MAX_CELLS}</b>\n"
             "<blockquote><i>Призов больше, чем ячеек? Удали лишние призы.</i></blockquote>"
         )
         return
-    settings["cells"] = n
+    settings[mode]["cells"] = n
     save_settings()
     await state.clear()
-    await message.answer(settings_text(), reply_markup=menu_kb())
+    await message.answer(mode_text(mode), reply_markup=mode_kb(mode))
 
 
-@dp.callback_query(F.data == "adm:add", ADM)
+@dp.callback_query(F.data.startswith("adm:add:"), ADM)
 async def adm_add(call: CallbackQuery, state: FSMContext):
-    free = settings["cells"] - total_prizes()
+    mode = call.data.split(":")[2]
+    free = settings[mode]["cells"] - total_prizes(mode)
     if free <= 0:
         await call.answer("Все ячейки заняты призами. Увеличь число ячеек.", show_alert=True)
         return
+    await state.update_data(mode=mode)
     await state.set_state(Edit.prize)
     await call.message.edit_text(
-        "<b>Добавить приз</b>\n\n"
+        f"<b>{MODE_TITLES[mode]}: добавить приз</b>\n\n"
         "<blockquote><i>Отправь название и количество, например:\n"
         "Мишка 1\n🌹 Роза 2\n"
         "Если количество не указано, будет 1.\n"
         f"Свободных ячеек: {free}</i></blockquote>",
-        reply_markup=cancel_kb(),
+        reply_markup=cancel_kb(mode),
     )
     await call.answer()
 
@@ -274,56 +343,61 @@ def parse_prize(text: str):
 
 @dp.message(Edit.prize, PRIV, ADM)
 async def adm_add_input(message: Message, state: FSMContext):
+    mode = (await state.get_data()).get("mode", "jackpot")
     name, count = parse_prize(message.text or "")
-    free = settings["cells"] - total_prizes()
+    free = settings[mode]["cells"] - total_prizes(mode)
     if not name or count < 1:
         await message.answer("<b>Неверный формат</b>\n<blockquote><i>Пример: Мишка 1</i></blockquote>")
         return
     if count > free:
         await message.answer(f"<b>Не хватает ячеек</b>\n<blockquote><i>Свободно: {free}</i></blockquote>")
         return
-    for p in settings["prizes"]:
+    for p in settings[mode]["prizes"]:
         if p[0] == name:
             p[1] += count
             break
     else:
-        settings["prizes"].append([name, count])
+        settings[mode]["prizes"].append([name, count])
     save_settings()
     await state.clear()
-    await message.answer(settings_text(), reply_markup=menu_kb())
+    await message.answer(mode_text(mode), reply_markup=mode_kb(mode))
 
 
-@dp.callback_query(F.data == "adm:del", ADM)
+@dp.callback_query(F.data.startswith("adm:del:"), ADM)
 async def adm_del(call: CallbackQuery):
-    if not settings["prizes"]:
+    mode = call.data.split(":")[2]
+    if not settings[mode]["prizes"]:
         await call.answer("Призов нет", show_alert=True)
         return
     kb = InlineKeyboardBuilder()
-    for i, (n, c) in enumerate(settings["prizes"]):
-        kb.button(text=f"{n} × {c}", callback_data=f"adm:rm:{i}")
-    kb.button(text="Назад", callback_data="adm:menu")
+    for i, (n, c) in enumerate(settings[mode]["prizes"]):
+        kb.button(text=f"{n} × {c}", callback_data=f"adm:rm:{mode}:{i}")
+    kb.button(text="Назад", callback_data=f"adm:m:{mode}")
     kb.adjust(1)
     await call.message.edit_text(
-        "<b>Удалить приз</b>\n\n<i>Выбери приз:</i>", reply_markup=kb.as_markup()
+        f"<b>{MODE_TITLES[mode]}: удалить приз</b>\n\n<i>Выбери приз:</i>",
+        reply_markup=kb.as_markup(),
     )
     await call.answer()
 
 
 @dp.callback_query(F.data.startswith("adm:rm:"), ADM)
 async def adm_rm(call: CallbackQuery):
-    i = int(call.data.split(":")[2])
-    if 0 <= i < len(settings["prizes"]):
-        settings["prizes"].pop(i)
+    _, _, mode, i = call.data.split(":")
+    i = int(i)
+    if 0 <= i < len(settings[mode]["prizes"]):
+        settings[mode]["prizes"].pop(i)
         save_settings()
-    await call.message.edit_text(settings_text(), reply_markup=menu_kb())
+    await call.message.edit_text(mode_text(mode), reply_markup=mode_kb(mode))
     await call.answer("Удалено")
 
 
-@dp.callback_query(F.data == "adm:clear", ADM)
+@dp.callback_query(F.data.startswith("adm:clear:"), ADM)
 async def adm_clear(call: CallbackQuery):
-    settings["prizes"] = []
+    mode = call.data.split(":")[2]
+    settings[mode]["prizes"] = []
     save_settings()
-    await call.message.edit_text(settings_text(), reply_markup=menu_kb())
+    await call.message.edit_text(mode_text(mode), reply_markup=mode_kb(mode))
     await call.answer("Призы очищены")
 
 
@@ -358,3 +432,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+    
