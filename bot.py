@@ -25,15 +25,15 @@ ADMIN_IDS = {
 MAX_CELLS = 25
 SETTINGS_FILE = "settings.json"
 
-# Значение 🎰 -> режим (у каждой комбинации свои настройки в админ-панели)
-# 64 = 777, 43 = три лимона, 22 = три винограда, 1 = три BAR
-COMBOS = {64: "jackpot", 43: "lemon", 22: "grapes", 1: "bar"}
-MODE_TITLES = {
-    "jackpot": "Джекпот 777",
-    "lemon": "Три лимона",
-    "grapes": "Три винограда",
-    "bar": "Три BAR",
+# Значения 🎰 -> (режим, название комбинации)
+# 64 = 777, 1 = три BAR, 22 = три винограда, 43 = три лимона
+COMBOS = {
+    64: ("jackpot", "Джекпот 777"),
+    1: ("other", "Три BAR"),
+    22: ("other", "Три винограда"),
+    43: ("other", "Три лимона"),
 }
+MODE_TITLES = {"jackpot": "Джекпот 777", "other": "Другие комбинации"}
 # ===============================================
 
 bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -45,9 +45,7 @@ ADM = F.from_user.id.in_(ADMIN_IDS)
 # ---------- настройки (меняются в админ-панели) ----------
 settings = {
     "jackpot": {"cells": 25, "prizes": [["🧸 Мишка", 25]]},
-    "lemon": {"cells": 3, "prizes": [["🧸 Мишка", 1]]},
-    "grapes": {"cells": 3, "prizes": [["🧸 Мишка", 1]]},
-    "bar": {"cells": 3, "prizes": [["🧸 Мишка", 1]]},
+    "other": {"cells": 3, "prizes": [["🧸 Мишка", 1]]},
 }
 
 
@@ -55,14 +53,11 @@ def load_settings():
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
             data = json.load(f)
-    except Exception:
-        return
-    for mode in settings:
-        try:
+        for mode in settings:
             settings[mode]["cells"] = int(data[mode]["cells"])
             settings[mode]["prizes"] = [[str(n), int(c)] for n, c in data[mode]["prizes"]]
-        except Exception:
-            pass
+    except Exception:
+        pass
 
 
 def save_settings():
@@ -109,10 +104,10 @@ async def on_slot(message: Message):
         return
     if message.forward_origin is not None:
         return
-    mode = COMBOS.get(message.dice.value)
-    if not mode:  # остальные комбинации не работают
+    combo = COMBOS.get(message.dice.value)
+    if not combo:  # остальные комбинации не работают
         return
-    combo_name = MODE_TITLES[mode]
+    mode, combo_name = combo
 
     game_id = uuid.uuid4().hex[:8]
     cells = make_cells(mode)
@@ -432,4 +427,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-    
