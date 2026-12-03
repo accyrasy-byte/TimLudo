@@ -176,9 +176,11 @@ def norm_emoji(e: str | None) -> str:
 
 
 def gift_emoji(g) -> str | None:
+    # эмодзи подарка лежит в атрибуте стикера (обычного или кастом-эмодзи)
     for a in getattr(getattr(g, "sticker", None), "attributes", None) or []:
-        if isinstance(a, DocumentAttributeSticker):
-            return a.alt
+        alt = getattr(a, "alt", None)
+        if alt:
+            return alt
     return None
 
 
