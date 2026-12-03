@@ -12,7 +12,7 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 # ================== НАСТРОЙКИ ==================
@@ -22,6 +22,12 @@ PRIZE_GIVER = "@Tlmoxa01"  # кого тегает бот при выбитом 
 ADMIN_IDS = {
     int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x
 }
+# ID чатов, где бот работает, через запятую в переменной ALLOWED_CHAT_IDS
+# (например: -1001234567890). В остальных чатах бот сам выходит.
+ALLOWED_CHAT_IDS = {
+    int(x) for x in os.environ.get("ALLOWED_CHAT_IDS", "").replace(" ", "").split(",") if x
+}
+GROUPS = ("group", "supergroup")
 MAX_CELLS = 25
 SETTINGS_FILE = "settings.json"
 
@@ -99,13 +105,42 @@ def msg_link(chat, message_id: int) -> str | None:
     return None
 
 
+# ================== ПРИВЯЗКА К ЧАТУ ==================
+async def leave(chat_id: int):
+    try:
+        await bot.leave_chat(chat_id)
+    except Exception as e:
+        print("leave error:", chat_id, e)
+
+
+@dp.message(Command("chatid"), F.chat.type.in_(GROUPS), ADM)
+async def cmd_chatid(message: Message):
+    await message.reply(f"ID этого чата: <code>{message.chat.id}</code>")
+
+
+@dp.message(F.chat.type.in_(GROUPS), ~F.chat.id.in_(ALLOWED_CHAT_IDS))
+async def guard_foreign_chat(message: Message):
+    # чужой чат: если привязка настроена, бот выходит
+    if ALLOWED_CHAT_IDS:
+        await leave(message.chat.id)
+
+
+@dp.my_chat_member(F.chat.type.in_(GROUPS))
+async def on_added(upd: ChatMemberUpdated):
+    if upd.new_chat_member.status in ("member", "administrator"):
+        if ALLOWED_CHAT_IDS and upd.chat.id not in ALLOWED_CHAT_IDS:
+            await leave(upd.chat.id)
+
+
 # ================== ИГРА В ГРУППЕ ==================
 games: dict[str, dict] = {}
 
 
 @dp.message(F.dice.emoji == "🎰")
 async def on_slot(message: Message):
-    if message.chat.type not in ("group", "supergroup"):
+    if message.chat.type not in GROUPS:
+        return
+    if message.chat.id not in ALLOWED_CHAT_IDS:  # только привязанный чат
         return
     if message.forward_origin is not None:
         return
@@ -424,6 +459,8 @@ async def start_web():
 async def main():
     if not ADMIN_IDS:
         print("ВНИМАНИЕ: переменная ADMIN_IDS пустая, админ-панель и заявки не работают")
+    if not ALLOWED_CHAT_IDS:
+        print("ВНИМАНИЕ: переменная ALLOWED_CHAT_IDS пустая, бот не работает ни в одном чате")
     load_settings()
     await start_web()
     await bot.delete_webhook(drop_pending_updates=True)
