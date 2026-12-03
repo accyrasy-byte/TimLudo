@@ -3,6 +3,8 @@ import html
 import json
 import os
 import random
+import re
+import time
 import uuid
 
 from aiohttp import web
@@ -14,6 +16,21 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+from telethon import TelegramClient
+from telethon.errors import SessionPasswordNeededError
+from telethon.sessions import StringSession
+from telethon.tl.functions.payments import (
+    GetPaymentFormRequest,
+    GetStarGiftsRequest,
+    GetStarsStatusRequest,
+    SendStarsFormRequest,
+)
+from telethon.tl.types import (
+    DocumentAttributeSticker,
+    InputInvoiceStarGift,
+    InputPeerSelf,
+    TextWithEntities,
+)
 
 # ================== НАСТРОЙКИ ==================
 TOKEN = os.environ["BOT_TOKEN"]
@@ -27,6 +44,10 @@ ADMIN_IDS = {
 ALLOWED_CHAT_IDS = {
     int(x) for x in os.environ.get("ALLOWED_CHAT_IDS", "").replace(" ", "").split(",") if x
 }
+# Аккаунт выдачи подарков (юзербот). Данные из my.telegram.org и строка сессии
+API_ID = int(os.environ.get("API_ID", "0") or 0)
+API_HASH = os.environ.get("API_HASH", "")
+SESSION_STRING = os.environ.get("SESSION_STRING", "")
 GROUPS = ("group", "supergroup")
 MAX_CELLS = 25
 SETTINGS_FILE = "settings.json"
@@ -57,12 +78,17 @@ settings = {
 }
 
 
+auto_state = {"on": True}  # автовыдача подарков, переключается в админ-панели
+
+
 def load_settings():
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
             data = json.load(f)
     except Exception:
         return
+    if "auto" in data:
+        auto_state["on"] = bool(data["auto"])
     for mode in settings:
         try:
             settings[mode]["cells"] = int(data[mode]["cells"])
@@ -74,7 +100,7 @@ def load_settings():
 def save_settings():
     try:
         with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(settings, f, ensure_ascii=False)
+            json.dump({**settings, "auto": auto_state["on"]}, f, ensure_ascii=False)
     except Exception:
         pass
 
@@ -132,6 +158,132 @@ async def on_added(upd: ChatMemberUpdated):
             await leave(upd.chat.id)
 
 
+# ================== АВТОВЫДАЧА ПОДАРКОВ (аккаунт-юзербот) ==================
+# Ключевое слово в названии приза -> эмодзи подарка Telegram
+GIFT_KEYWORDS = {
+    "мишк": "🧸", "bear": "🧸", "роз": "🌹", "букет": "💐", "сердц": "❤",
+    "подар": "🎁", "торт": "🎂", "ракет": "🚀", "шампан": "🍾",
+    "кубок": "🏆", "кольц": "💍", "бриллиант": "💎", "алмаз": "💎",
+}
+
+ub: TelegramClient | None = None  # клиент аккаунта выдачи
+gift_lock = asyncio.Lock()
+_gifts_cache = {"t": 0.0, "items": []}
+
+
+def norm_emoji(e: str | None) -> str:
+    return (e or "").replace("\ufe0f", "")
+
+
+def gift_emoji(g) -> str | None:
+    for a in getattr(getattr(g, "sticker", None), "attributes", None) or []:
+        if isinstance(a, DocumentAttributeSticker):
+            return a.alt
+    return None
+
+
+async def start_userbot():
+    global ub
+    session = SESSION_STRING
+    if not session:
+        try:
+            with open("session.txt", encoding="utf-8") as f:
+                session = f.read().strip()
+        except Exception:
+            session = ""
+    if not (API_ID and API_HASH and session):
+        print("ВНИМАНИЕ: аккаунт выдачи не подключён. Отправь боту /login в личке")
+        return
+    try:
+        client = TelegramClient(StringSession(session), API_ID, API_HASH)
+        await client.connect()
+        if not await client.is_user_authorized():
+            print("ВНИМАНИЕ: SESSION_STRING недействителен, создай новый")
+            await client.disconnect()
+            return
+        me = await client.get_me()
+        ub = client
+        print("Аккаунт выдачи подключён:", me.username or me.id)
+    except Exception as e:
+        print("userbot error:", e)
+
+
+async def get_gifts() -> list:
+    if _gifts_cache["items"] and time.time() - _gifts_cache["t"] < 600:
+        return _gifts_cache["items"]
+    res = await ub(GetStarGiftsRequest(hash=0))
+    items = list(getattr(res, "gifts", None) or [])
+    _gifts_cache.update(t=time.time(), items=items)
+    return items
+
+
+async def find_gift(prize: str):
+    """Подбирает подарок по эмодзи или слову в названии приза."""
+    low = prize.lower()
+    want = next((norm_emoji(e) for k, e in GIFT_KEYWORDS.items() if k in low), None)
+    found = []
+    for g in await get_gifts():
+        ge = norm_emoji(gift_emoji(g))
+        if not ge or not hasattr(g, "stars"):
+            continue
+        if getattr(g, "sold_out", False) or getattr(g, "auction", False):
+            continue
+        if ge == want or ge in norm_emoji(prize):
+            found.append(g)
+    if not found:
+        return None
+    # сначала безлимитные, затем самые дешёвые
+    found.sort(key=lambda g: (bool(getattr(g, "limited", False)), g.stars))
+    return found[0]
+
+
+async def resolve_peer(user, chat_id: int):
+    """Находит игрока для аккаунта выдачи (аккаунт должен быть в этом чате)."""
+    for ref in (user.id, user.username):
+        if not ref:
+            continue
+        try:
+            return await ub.get_input_entity(ref)
+        except Exception:
+            pass
+    try:
+        async for u in ub.iter_participants(chat_id, search=user.first_name or "", limit=200):
+            if u.id == user.id:
+                return await ub.get_input_entity(u)
+    except Exception as e:
+        print("participants error:", e)
+    return None
+
+
+async def auto_gift(user, prize: str, chat_id: int) -> tuple[bool, str]:
+    """Аккаунт выдачи покупает подарок за свои звёзды и отправляет игроку."""
+    if not auto_state["on"]:
+        return False, "автовыдача выключена"
+    if ub is None:
+        return False, "аккаунт выдачи не подключён"
+    async with gift_lock:
+        try:
+            gift = await find_gift(prize)
+        except Exception as e:
+            return False, f"не удалось получить список подарков: {str(e)[:150]}"
+        if not gift:
+            return False, "для этого приза нет подходящего подарка"
+        peer = await resolve_peer(user, chat_id)
+        if peer is None:
+            return False, "аккаунт выдачи не видит игрока (его нет в чате или он не писал)"
+        try:
+            invoice = InputInvoiceStarGift(
+                peer=peer,
+                gift_id=gift.id,
+                message=TextWithEntities(text="Поздравляем с победой!", entities=[]),
+            )
+            form = await ub(GetPaymentFormRequest(invoice=invoice))
+            await ub(SendStarsFormRequest(form_id=form.form_id, invoice=invoice))
+        except Exception as e:
+            return False, str(e)[:200]
+    return True, f"{gift_emoji(gift) or ''} за {gift.stars} звёзд"
+
+
 # ================== ИГРА В ГРУППЕ ==================
 games: dict[str, dict] = {}
 
@@ -174,7 +326,7 @@ async def on_slot(message: Message):
     )
 
 
-async def notify_admins(call: CallbackQuery, prize: str, combo: str):
+async def notify_admins(call: CallbackQuery, prize: str, combo: str, auto_note: str, done: bool):
     user = call.from_user
     uname = f"@{user.username}" if user.username else "нет username"
     chat = call.message.chat
@@ -185,15 +337,17 @@ async def notify_admins(call: CallbackQuery, prize: str, combo: str):
         f"<b>ID:</b> <code>{user.id}</code>\n"
         f"<b>Комбинация:</b> {html.escape(combo)}\n"
         f"<b>Приз:</b> {html.escape(prize)}\n"
-        f"<b>Чат:</b> {html.escape(chat.title or str(chat.id))}</blockquote>"
+        f"<b>Чат:</b> {html.escape(chat.title or str(chat.id))}</blockquote>\n\n"
+        f"<i>{html.escape(auto_note)}</i>"
     )
     if link:
         text += f'\n\n<a href="{link}">Перейти к сообщению</a>'
     kb = InlineKeyboardBuilder()
-    kb.button(text="Выдано", callback_data="done")
+    if not done:
+        kb.button(text="Выдано", callback_data="done")
     for admin_id in ADMIN_IDS:
         try:
-            await bot.send_message(admin_id, text, reply_markup=kb.as_markup())
+            await bot.send_message(admin_id, text, reply_markup=kb.as_markup() if not done else None)
         except Exception as e:  # админ не нажимал /start у бота
             print("notify error:", admin_id, e)
 
@@ -210,21 +364,28 @@ async def on_pick(call: CallbackQuery):
         return
 
     prize = game["cells"][int(idx)]
-    del games[game_id]  # одна попытка
+    del games[game_id]  # одна попытка, повторно подарок не уйдёт
+    await call.answer()
 
     if prize is None:
         await call.message.edit_text(
             f"<b>Пусто</b>\n\n"
             f"<blockquote>{mention(call.from_user)} открыл пустую ячейку</blockquote>"
         )
+        return
+
+    ok, info = await auto_gift(call.from_user, prize, call.message.chat.id)
+    head = (
+        f"🎉 <b>ПРИЗ ВЫБИТ!</b> 🎉\n\n"
+        f"<blockquote>{mention(call.from_user)} выбил: <b><u>{html.escape(prize)}</u></b></blockquote>\n\n"
+    )
+    if ok:
+        await call.message.edit_text(head + "🎁 <i>Приз отправлен автоматически</i>")
+        await notify_admins(call, prize, game["combo"], f"Выдано автоматически: {info}", done=True)
     else:
-        await call.message.edit_text(
-            f"🎉 <b>ПРИЗ ВЫБИТ!</b> 🎉\n\n"
-            f"<blockquote>{mention(call.from_user)} выбил: <b><u>{html.escape(prize)}</u></b></blockquote>\n\n"
-            f"🔔 {PRIZE_GIVER}, <i>выдай приз!</i> 🎁"
-        )
-        await notify_admins(call, prize, game["combo"])
-    await call.answer()
+        # автовыдача не сработала: вручную, как раньше
+        await call.message.edit_text(head + f"🔔 {PRIZE_GIVER}, <i>выдай приз!</i> 🎁")
+        await notify_admins(call, prize, game["combo"], f"Автовыдача не сработала: {info}", done=False)
 
 
 # ================== АДМИН-ПАНЕЛЬ (личка) ==================
@@ -240,6 +401,7 @@ def main_text() -> str:
         lines.append(
             f"<b>{title}:</b> {cfg['cells']} ячеек, призов: {total_prizes(mode)}"
         )
+    lines.append(f"<b>Автовыдача:</b> {'включена' if auto_state['on'] else 'выключена'}")
     return (
         "<b>Панель управления</b>\n\n"
         "<blockquote>" + "\n".join(lines) + "</blockquote>\n\n"
@@ -251,6 +413,10 @@ def main_kb():
     kb = InlineKeyboardBuilder()
     for mode, title in MODE_TITLES.items():
         kb.button(text=title, callback_data=f"adm:m:{mode}")
+    kb.button(
+        text=f"Автовыдача: {'выключить' if auto_state['on'] else 'включить'}",
+        callback_data="adm:auto",
+    )
     kb.adjust(1)
     return kb.as_markup()
 
@@ -302,6 +468,47 @@ async def adm_menu(call: CallbackQuery, state: FSMContext):
     await state.clear()
     await call.message.edit_text(main_text(), reply_markup=main_kb())
     await call.answer()
+
+
+@dp.callback_query(F.data == "adm:auto", ADM)
+async def adm_auto(call: CallbackQuery):
+    auto_state["on"] = not auto_state["on"]
+    save_settings()
+    await call.message.edit_text(main_text(), reply_markup=main_kb())
+    await call.answer("Автовыдача включена" if auto_state["on"] else "Автовыдача выключена")
+
+
+@dp.message(Command("gifts"), PRIV, ADM)
+async def adm_gifts(message: Message):
+    if ub is None:
+        await message.answer("<b>Аккаунт выдачи не подключён</b>")
+        return
+    try:
+        gifts = await get_gifts()
+    except Exception as e:
+        await message.answer(f"<b>Ошибка:</b> {html.escape(str(e)[:200])}")
+        return
+    rows = [
+        f"{gift_emoji(g) or '?'} — {g.stars} звёзд" + (" (лимит.)" if getattr(g, "limited", False) else "")
+        for g in gifts if hasattr(g, "stars") and not getattr(g, "sold_out", False)
+    ]
+    await message.answer(
+        "<b>Доступные подарки</b>\n\n<blockquote>" + "\n".join(rows[:60]) + "</blockquote>"
+    )
+
+
+@dp.message(Command("balance"), PRIV, ADM)
+async def adm_balance(message: Message):
+    if ub is None:
+        await message.answer("<b>Аккаунт выдачи не подключён</b>")
+        return
+    try:
+        res = await ub(GetStarsStatusRequest(peer=InputPeerSelf()))
+        bal = getattr(res.balance, "amount", res.balance)
+    except Exception as e:
+        await message.answer(f"<b>Ошибка:</b> {html.escape(str(e)[:200])}")
+        return
+    await message.answer(f"<b>Баланс аккаунта выдачи:</b> {bal} звёзд")
 
 
 @dp.callback_query(F.data.startswith("adm:m:"), ADM)
@@ -442,6 +649,157 @@ async def adm_done(call: CallbackQuery):
     await call.answer()
 
 
+# ================== ВХОД В АККАУНТ ВЫДАЧИ ПРЯМО В БОТЕ ==================
+class Login(StatesGroup):
+    phone = State()
+    code = State()
+    password = State()
+
+
+login_tmp: dict[int, dict] = {}
+
+
+async def drop_login(uid: int):
+    data = login_tmp.pop(uid, None)
+    if data:
+        try:
+            await data["client"].disconnect()
+        except Exception:
+            pass
+
+
+@dp.message(Command("cancel"), PRIV, ADM)
+async def login_cancel(message: Message, state: FSMContext):
+    await drop_login(message.from_user.id)
+    await state.clear()
+    await message.answer("<i>Отменено.</i>")
+
+
+@dp.message(Command("login"), PRIV, ADM)
+async def login_start(message: Message, state: FSMContext):
+    if not (API_ID and API_HASH):
+        await message.answer(
+            "<b>Сначала добавь API_ID и API_HASH в переменные Render</b>\n"
+            "<blockquote><i>Их можно взять на my.telegram.org</i></blockquote>"
+        )
+        return
+    await drop_login(message.from_user.id)
+    await state.set_state(Login.phone)
+    await message.answer(
+        "<b>Вход в аккаунт выдачи</b>\n\n"
+        "<blockquote><i>Отправь номер аккаунта с + и кодом страны, например +380...\n"
+        "Отмена: /cancel</i></blockquote>"
+    )
+
+
+@dp.message(Login.phone, PRIV, ADM)
+async def login_phone(message: Message, state: FSMContext):
+    phone = (message.text or "").strip().replace(" ", "")
+    client = TelegramClient(StringSession(), API_ID, API_HASH)
+    try:
+        await client.connect()
+        sent = await client.send_code_request(phone)
+    except Exception as e:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        await state.clear()
+        await message.answer(f"<b>Ошибка:</b> {html.escape(str(e)[:200])}\n\nНачни заново: /login")
+        return
+    login_tmp[message.from_user.id] = {
+        "client": client, "phone": phone, "hash": sent.phone_code_hash,
+    }
+    await state.set_state(Login.code)
+    await message.answer(
+        "<b>Код отправлен</b> в Telegram на этот аккаунт\n\n"
+        "<blockquote><i>Отправь код, разделив цифры пробелами, например: 1 2 3 4 5\n"
+        "Так Telegram не отклонит его. Сообщение с кодом бот сразу удалит.</i></blockquote>"
+    )
+
+
+@dp.message(Login.code, PRIV, ADM)
+async def login_code(message: Message, state: FSMContext):
+    uid = message.from_user.id
+    data = login_tmp.get(uid)
+    code = re.sub(r"\D", "", message.text or "")
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    if not data:
+        await state.clear()
+        await message.answer("<b>Сессия входа устарела</b>\n\nНачни заново: /login")
+        return
+    try:
+        await data["client"].sign_in(
+            phone=data["phone"], code=code, phone_code_hash=data["hash"]
+        )
+    except SessionPasswordNeededError:
+        await state.set_state(Login.password)
+        await message.answer(
+            "<b>Нужен пароль двухфакторной защиты</b>\n\n"
+            "<blockquote><i>Отправь пароль, сообщение будет удалено.</i></blockquote>"
+        )
+        return
+    except Exception as e:
+        await drop_login(uid)
+        await state.clear()
+        await message.answer(
+            f"<b>Ошибка:</b> {html.escape(str(e)[:200])}\n\n"
+            "Запроси новый код: /login"
+        )
+        return
+    await finish_login(message, state, data["client"])
+
+
+@dp.message(Login.password, PRIV, ADM)
+async def login_password(message: Message, state: FSMContext):
+    uid = message.from_user.id
+    data = login_tmp.get(uid)
+    pw = message.text or ""
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    if not data:
+        await state.clear()
+        await message.answer("<b>Сессия входа устарела</b>\n\nНачни заново: /login")
+        return
+    try:
+        await data["client"].sign_in(password=pw)
+    except Exception as e:
+        await message.answer(f"<b>Неверный пароль или ошибка:</b> {html.escape(str(e)[:150])}\n\nПопробуй ещё раз или /cancel")
+        return
+    await finish_login(message, state, data["client"])
+
+
+async def finish_login(message: Message, state: FSMContext, client: TelegramClient):
+    global ub
+    session = client.session.save()
+    me = await client.get_me()
+    old, ub = ub, client
+    if old and old is not client:
+        try:
+            await old.disconnect()
+        except Exception:
+            pass
+    login_tmp.pop(message.from_user.id, None)
+    await state.clear()
+    try:
+        with open("session.txt", "w", encoding="utf-8") as f:
+            f.write(session)
+    except Exception:
+        pass
+    name = html.escape(me.first_name or "") + (f" (@{me.username})" if me.username else "")
+    await message.answer(
+        f"<b>Аккаунт подключён:</b> {name}\n\n"
+        "<blockquote><i>Чтобы вход не пропал после перезапуска Render, добавь строку ниже "
+        "в Environment как SESSION_STRING. Потом удали это сообщение.</i></blockquote>"
+    )
+    await message.answer(f"<code>{session}</code>")
+
+
 # ================== ВЕБ-СЕРВЕР ДЛЯ RENDER / UPTIMEROBOT ==================
 async def health(_):
     return web.Response(text="OK")
@@ -462,6 +820,7 @@ async def main():
     if not ALLOWED_CHAT_IDS:
         print("ВНИМАНИЕ: переменная ALLOWED_CHAT_IDS пустая, бот не работает ни в одном чате")
     load_settings()
+    await start_userbot()
     await start_web()
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
