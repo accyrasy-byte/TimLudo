@@ -18,6 +18,7 @@ from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from telethon import TelegramClient
 from telethon.errors import SessionPasswordNeededError
+from telethon.extensions import html as tl_html
 from telethon.sessions import StringSession
 from telethon.tl.functions.payments import (
     GetPaymentFormRequest,
@@ -49,6 +50,14 @@ API_ID = int(os.environ.get("API_ID", "0") or 0)
 API_HASH = os.environ.get("API_HASH", "")
 SESSION_STRING = os.environ.get("SESSION_STRING", "")
 GROUPS = ("group", "supergroup")
+# Короткая подпись к самому подарку (без форматирования)
+GIFT_NOTE = "Поздравляю с выигрышем!"
+# Сообщение победителю в личку от аккаунта выдачи
+# (HTML: <b> жирный, <i> курсив, <u> подчёркнутый)
+GIFT_TEXT_HTML = (
+    "🎉 <b>Поздравляю с выигрышем!</b>\n\n"
+    "<i>Оставьте, пожалуйста, отзыв со скриншотом тут</i> — <b>@lutootz</b>"
+)
 MAX_CELLS = 25
 SETTINGS_FILE = "settings.json"
 
@@ -277,12 +286,17 @@ async def auto_gift(user, prize: str, chat_id: int) -> tuple[bool, str]:
             invoice = InputInvoiceStarGift(
                 peer=peer,
                 gift_id=gift.id,
-                message=TextWithEntities(text="Поздравляем с победой!", entities=[]),
+                message=TextWithEntities(text=GIFT_NOTE, entities=[]),
             )
             form = await ub(GetPaymentFormRequest(invoice=invoice))
             await ub(SendStarsFormRequest(form_id=form.form_id, invoice=invoice))
         except Exception as e:
             return False, str(e)[:200]
+    # сообщение победителю в личку (если не дойдёт, подарок уже отправлен)
+    try:
+        await ub.send_message(peer, GIFT_TEXT_HTML, parse_mode="html")
+    except Exception as e:
+        print("dm error:", e)
     return True, f"{gift_emoji(gift) or ''} за {gift.stars} звёзд"
 
 
