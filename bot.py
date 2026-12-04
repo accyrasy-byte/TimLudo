@@ -1,11 +1,14 @@
 import asyncio
 import html
+import io
 import json
 import os
 import random
 import re
 import time
 import uuid
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
@@ -16,7 +19,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from telethon import TelegramClient
+from telethon import TelegramClient, events
 from telethon.errors import SessionPasswordNeededError
 from telethon.extensions import html as tl_html
 from telethon.sessions import StringSession
@@ -49,6 +52,8 @@ ALLOWED_CHAT_IDS = {
 API_ID = int(os.environ.get("API_ID", "0") or 0)
 API_HASH = os.environ.get("API_HASH", "")
 SESSION_STRING = os.environ.get("SESSION_STRING", "")
+TIMEZONE = os.environ.get("TIMEZONE", "Europe/Kyiv")  # часовой пояс для статистики «за день»
+ACCOUNT_2FA = os.environ.get("ACCOUNT_2FA", "")  # пароль 2FA аккаунта выдачи (по желанию)
 GROUPS = ("group", "supergroup")
 # Короткая подпись к самому подарку (без форматирования)
 GIFT_NOTE = "Поздравляю с выигрышем!"
@@ -90,28 +95,52 @@ settings = {
 auto_state = {"on": True}  # автовыдача подарков, переключается в админ-панели
 
 
+stats: dict = {}  # день -> {id игрока: {"n": круток, "u": username, "f": имя}}
+store_state = {"dirty": False, "urgent": False, "last": 0.0}
+data_msg = {"id": None}
+
+
+def snapshot() -> dict:
+    return {"settings": settings, "auto": auto_state["on"], "stats": stats}
+
+
+def apply_data(data: dict):
+    if "auto" in data:
+        auto_state["on"] = bool(data["auto"])
+    src = data.get("settings", data)
+    for mode in settings:
+        try:
+            settings[mode]["cells"] = int(src[mode]["cells"])
+            settings[mode]["prizes"] = [[str(n), int(c)] for n, c in src[mode]["prizes"]]
+        except Exception:
+            pass
+    st = data.get("stats")
+    if isinstance(st, dict):
+        stats.clear()
+        stats.update(st)
+
+
+def mark_dirty(urgent: bool = False):
+    store_state["dirty"] = True
+    if urgent:
+        store_state["urgent"] = True
+
+
 def load_settings():
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
-            data = json.load(f)
+            apply_data(json.load(f))
     except Exception:
-        return
-    if "auto" in data:
-        auto_state["on"] = bool(data["auto"])
-    for mode in settings:
-        try:
-            settings[mode]["cells"] = int(data[mode]["cells"])
-            settings[mode]["prizes"] = [[str(n), int(c)] for n, c in data[mode]["prizes"]]
-        except Exception:
-            pass
+        pass
 
 
 def save_settings():
     try:
         with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump({**settings, "auto": auto_state["on"]}, f, ensure_ascii=False)
+            json.dump(snapshot(), f, ensure_ascii=False)
     except Exception:
         pass
+    mark_dirty(urgent=True)
 
 
 def total_prizes(mode: str) -> int:
@@ -214,6 +243,7 @@ async def start_userbot():
             return
         me = await client.get_me()
         ub = client
+        attach_handlers(client)
         print("Аккаунт выдачи подключён:", me.username or me.id)
     except Exception as e:
         print("userbot error:", e)
@@ -266,22 +296,22 @@ async def resolve_peer(user, chat_id: int):
     return None
 
 
-async def auto_gift(user, prize: str, chat_id: int) -> tuple[bool, str]:
+async def auto_gift(user, prize: str, chat_id: int) -> tuple[bool, str, str | None]:
     """Аккаунт выдачи покупает подарок за свои звёзды и отправляет игроку."""
     if not auto_state["on"]:
-        return False, "автовыдача выключена"
+        return False, "автовыдача выключена", None
     if ub is None:
-        return False, "аккаунт выдачи не подключён"
+        return False, "аккаунт выдачи не подключён", None
     async with gift_lock:
         try:
             gift = await find_gift(prize)
         except Exception as e:
-            return False, f"не удалось получить список подарков: {str(e)[:150]}"
+            return False, f"не удалось получить список подарков: {str(e)[:150]}", None
         if not gift:
-            return False, "для этого приза нет подходящего подарка"
+            return False, "для этого приза нет подходящего подарка", None
         peer = await resolve_peer(user, chat_id)
         if peer is None:
-            return False, "аккаунт выдачи не видит игрока (его нет в чате или он не писал)"
+            return False, "аккаунт выдачи не видит игрока (его нет в чате или он не писал)", None
         try:
             invoice = InputInvoiceStarGift(
                 peer=peer,
@@ -291,13 +321,108 @@ async def auto_gift(user, prize: str, chat_id: int) -> tuple[bool, str]:
             form = await ub(GetPaymentFormRequest(invoice=invoice))
             await ub(SendStarsFormRequest(form_id=form.form_id, invoice=invoice))
         except Exception as e:
-            return False, str(e)[:200]
+            return False, str(e)[:200], None
     # сообщение победителю в личку (если не дойдёт, подарок уже отправлен)
+    dm_err = None
     try:
         await ub.send_message(peer, GIFT_TEXT_HTML, parse_mode="html")
     except Exception as e:
+        dm_err = str(e)[:120] or "неизвестная ошибка"
         print("dm error:", e)
-    return True, f"{gift_emoji(gift) or ''} за {gift.stars} звёзд"
+    return True, f"{gift_emoji(gift) or ''} за {gift.stars} звёзд", dm_err
+
+
+# ================== ХРАНЕНИЕ В «ИЗБРАННОМ» АККАУНТА ВЫДАЧИ ==================
+# Render Free стирает файлы при перезапуске, поэтому настройки и статистика
+# сохраняются файлом в «Избранном» аккаунта выдачи и подгружаются при старте.
+DATA_TAG = "#botdata"
+save_lock = asyncio.Lock()
+
+
+async def storage_load() -> bool:
+    if ub is None:
+        return False
+    try:
+        async for m in ub.iter_messages("me", search=DATA_TAG, limit=10):
+            if m.file and (m.message or "").strip() == DATA_TAG:
+                raw = await m.download_media(bytes)
+                apply_data(json.loads(raw.decode("utf-8")))
+                data_msg["id"] = m.id
+                print("Настройки и статистика загружены из Избранного")
+                return True
+    except Exception as e:
+        print("storage load error:", e)
+    return False
+
+
+async def storage_save():
+    if ub is None:
+        return
+    async with save_lock:
+        buf = io.BytesIO(json.dumps(snapshot(), ensure_ascii=False).encode("utf-8"))
+        buf.name = "bot_data.json"
+        new = await ub.send_file("me", buf, caption=DATA_TAG, force_document=True)
+        old, data_msg["id"] = data_msg["id"], new.id
+        if old:
+            try:
+                await ub.delete_messages("me", [old])
+            except Exception:
+                pass
+
+
+async def storage_loop():
+    while True:
+        await asyncio.sleep(3)
+        if not store_state["dirty"] or ub is None:
+            continue
+        wait = 3 if store_state["urgent"] else 30
+        if time.time() - store_state["last"] < wait:
+            continue
+        store_state.update(dirty=False, urgent=False, last=time.time())
+        try:
+            await storage_save()
+        except Exception as e:
+            print("storage save error:", e)
+            store_state["dirty"] = True
+
+
+# ================== СТАТИСТИКА КРУТОК ==================
+def now_local() -> datetime:
+    try:
+        return datetime.now(ZoneInfo(TIMEZONE))
+    except Exception:
+        return datetime.utcnow()
+
+
+def record_spin(user):
+    day = now_local().strftime("%Y-%m-%d")
+    rec = stats.setdefault(day, {}).setdefault(str(user.id), {"n": 0, "u": "", "f": ""})
+    rec["n"] += 1
+    rec["u"] = user.username or ""
+    rec["f"] = user.full_name
+    for old_day in sorted(stats)[:-7]:  # храним последние 7 дней
+        stats.pop(old_day, None)
+    mark_dirty()
+
+
+def top_text(limit: int = 10) -> str:
+    now = now_local()
+    users = stats.get(now.strftime("%Y-%m-%d"), {})
+    ranked = sorted(users.values(), key=lambda r: -r["n"])[:limit]
+    if not ranked:
+        return f"<b>Топ круток за сегодня</b>\n<i>{now:%d.%m.%Y}</i>\n\n<i>Пока никто не крутил.</i>"
+    rows = []
+    for i, r in enumerate(ranked, 1):
+        name = html.escape(r["f"] or r["u"] or "?")
+        if r["u"]:
+            name += f" (@{html.escape(r['u'])})"
+        rows.append(f"{i}. {name} — <b>{r['n']}</b>")
+    total = sum(r["n"] for r in users.values())
+    return (
+        f"<b>Топ круток за сегодня</b>\n<i>{now:%d.%m.%Y}</i>\n\n"
+        "<blockquote>" + "\n".join(rows) + "</blockquote>\n\n"
+        f"<i>Всего круток: {total}, участников: {len(users)}</i>"
+    )
 
 
 # ================== ИГРА В ГРУППЕ ==================
@@ -312,6 +437,8 @@ async def on_slot(message: Message):
         return
     if message.forward_origin is not None:
         return
+    if message.from_user and not message.from_user.is_bot:
+        record_spin(message.from_user)  # считаем все крутки, не только выигрышные
     mode = COMBOS.get(message.dice.value)
     if not mode:  # остальные комбинации не работают
         return
@@ -390,14 +517,19 @@ async def on_pick(call: CallbackQuery):
         )
         return
 
-    ok, info = await auto_gift(call.from_user, prize, call.message.chat.id)
+    ok, info, dm_err = await auto_gift(call.from_user, prize, call.message.chat.id)
     head = (
         f"🎉 <b>ПРИЗ ВЫБИТ!</b> 🎉\n\n"
         f"<blockquote>{mention(call.from_user)} выбил: <b><u>{html.escape(prize)}</u></b></blockquote>\n\n"
     )
     if ok:
-        await call.message.edit_text(head + "🎁 <i>Приз отправлен автоматически</i>")
-        await notify_admins(call, prize, game["combo"], f"Выдано автоматически: {info}", done=True)
+        text = head + "🎁 <i>Приз отправлен автоматически</i>"
+        note = f"Выдано автоматически: {info}"
+        if dm_err:  # в личку написать не вышло: просим отзыв прямо в чате
+            text += "\n\n<i>Оставьте, пожалуйста, отзыв со скриншотом тут</i> — <b>@lutootz</b>"
+            note += f"\nЛС победителю не отправлено: {dm_err}"
+        await call.message.edit_text(text)
+        await notify_admins(call, prize, game["combo"], note, done=True)
     else:
         # автовыдача не сработала: вручную, как раньше
         await call.message.edit_text(head + f"🔔 {PRIZE_GIVER}, <i>выдай приз!</i> 🎁")
@@ -408,6 +540,7 @@ async def on_pick(call: CallbackQuery):
 class Edit(StatesGroup):
     cells = State()
     prize = State()
+    prizes_all = State()
 
 
 def main_text() -> str:
@@ -433,6 +566,7 @@ def main_kb():
         text=f"Автовыдача: {'выключить' if auto_state['on'] else 'включить'}",
         callback_data="adm:auto",
     )
+    kb.button(text="Статистика круток", callback_data="adm:stats")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -453,6 +587,7 @@ def mode_text(mode: str) -> str:
 def mode_kb(mode: str):
     kb = InlineKeyboardBuilder()
     kb.button(text="Количество ячеек", callback_data=f"adm:cells:{mode}")
+    kb.button(text="Задать призы списком", callback_data=f"adm:all:{mode}")
     kb.button(text="Добавить приз", callback_data=f"adm:add:{mode}")
     kb.button(text="Удалить приз", callback_data=f"adm:del:{mode}")
     kb.button(text="Очистить все призы", callback_data=f"adm:clear:{mode}")
@@ -665,6 +800,135 @@ async def adm_done(call: CallbackQuery):
     await call.answer()
 
 
+# ================== ДОПОЛНИТЕЛЬНЫЕ КОМАНДЫ АДМИНА ==================
+service_msgs: list = []  # последние сообщения от Telegram (коды входа)
+last_pw = {"pw": ""}     # пароль 2FA, введённый при /login (только в памяти)
+
+
+async def on_service_msg(event):
+    if event.chat_id != 777000:
+        return
+    service_msgs.append({"t": time.time(), "text": event.raw_text or ""})
+    del service_msgs[:-5]
+
+
+def attach_handlers(client: TelegramClient):
+    client.add_event_handler(on_service_msg, events.NewMessage(incoming=True))
+
+
+async def delete_later(msg: Message, sec: int = 60):
+    await asyncio.sleep(sec)
+    try:
+        await msg.delete()
+    except Exception:
+        pass
+
+
+@dp.message(Command("code"), PRIV, ADM)
+async def adm_code(message: Message):
+    if ub is None:
+        await message.answer("<b>Аккаунт выдачи не подключён</b>")
+        return
+    text = None
+    fresh = [m for m in service_msgs if time.time() - m["t"] < 1800]
+    if fresh:
+        text = fresh[-1]["text"]
+    else:
+        try:
+            msgs = await ub.get_messages(777000, limit=1)
+            if msgs:
+                text = msgs[0].message
+        except Exception as e:
+            print("service chat error:", e)
+    if not text:
+        await message.answer(
+            "<b>Сообщений от Telegram нет</b>\n"
+            "<blockquote><i>Запроси вход на нужном устройстве и повтори /code.</i></blockquote>"
+        )
+        return
+    found = re.search(r"\b\d{5,6}\b", text)
+    code = f"\n\n<b>Код:</b> <code>{found.group(0)}</code>" if found else ""
+    sent = await message.answer(
+        f"<b>Последнее сообщение от Telegram</b>\n\n<blockquote>{html.escape(text[:500])}</blockquote>{code}\n\n"
+        "<i>Сообщение удалится через минуту.</i>"
+    )
+    asyncio.create_task(delete_later(sent))
+
+
+@dp.message(Command("2fa"), PRIV, ADM)
+async def adm_2fa(message: Message):
+    pw = ACCOUNT_2FA or last_pw["pw"]
+    if not pw:
+        await message.answer(
+            "<b>Пароль не сохранён</b>\n"
+            "<blockquote><i>Добавь переменную ACCOUNT_2FA в Render, и бот будет его показывать.</i></blockquote>"
+        )
+        return
+    sent = await message.answer(
+        f"<b>Пароль 2FA:</b> <code>{html.escape(pw)}</code>\n\n<i>Сообщение удалится через минуту.</i>"
+    )
+    asyncio.create_task(delete_later(sent))
+
+
+@dp.message(Command("top"), ADM)
+async def cmd_top(message: Message):
+    await message.answer(top_text())
+
+
+@dp.callback_query(F.data == "adm:stats", ADM)
+async def adm_stats(call: CallbackQuery):
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Обновить", callback_data="adm:stats")
+    kb.button(text="Назад", callback_data="adm:menu")
+    kb.adjust(1)
+    try:
+        await call.message.edit_text(top_text(), reply_markup=kb.as_markup())
+        await call.answer()
+    except Exception:
+        await call.answer("Без изменений")
+
+
+@dp.callback_query(F.data.startswith("adm:all:"), ADM)
+async def adm_all(call: CallbackQuery, state: FSMContext):
+    mode = call.data.split(":")[2]
+    await state.update_data(mode=mode)
+    await state.set_state(Edit.prizes_all)
+    await call.message.edit_text(
+        f"<b>{MODE_TITLES[mode]}: задать призы списком</b>\n\n"
+        "<blockquote><i>Отправь все призы, каждый с новой строки, например:\n"
+        "🧸 Мишка 20\n🌹 Роза 5\n"
+        f"Старые призы заменятся. Ячеек сейчас: {settings[mode]['cells']}.</i></blockquote>",
+        reply_markup=cancel_kb(mode),
+    )
+    await call.answer()
+
+
+@dp.message(Edit.prizes_all, PRIV, ADM)
+async def adm_all_input(message: Message, state: FSMContext):
+    mode = (await state.get_data()).get("mode", "jackpot")
+    merged: dict[str, int] = {}
+    for line in (message.text or "").splitlines():
+        if not line.strip():
+            continue
+        name, count = parse_prize(line)
+        if not name or count < 1:
+            await message.answer("<b>Неверный формат</b>\n<blockquote><i>Пример: Мишка 20</i></blockquote>")
+            return
+        merged[name] = merged.get(name, 0) + count
+    total = sum(merged.values())
+    cells = settings[mode]["cells"]
+    if total > cells:
+        await message.answer(
+            f"<b>Призов {total}, а ячеек {cells}</b>\n"
+            "<blockquote><i>Увеличь число ячеек или убери часть призов.</i></blockquote>"
+        )
+        return
+    settings[mode]["prizes"] = [[n, c] for n, c in merged.items()]
+    save_settings()
+    await state.clear()
+    await message.answer(mode_text(mode), reply_markup=mode_kb(mode))
+
+
 # ================== ВХОД В АККАУНТ ВЫДАЧИ ПРЯМО В БОТЕ ==================
 class Login(StatesGroup):
     phone = State()
@@ -787,6 +1051,7 @@ async def login_password(message: Message, state: FSMContext):
     except Exception as e:
         await message.answer(f"<b>Неверный пароль или ошибка:</b> {html.escape(str(e)[:150])}\n\nПопробуй ещё раз или /cancel")
         return
+    last_pw["pw"] = pw
     await finish_login(message, state, data["client"])
 
 
@@ -800,6 +1065,9 @@ async def finish_login(message: Message, state: FSMContext, client: TelegramClie
             await old.disconnect()
         except Exception:
             pass
+    attach_handlers(client)
+    if not await storage_load():  # у нового аккаунта данных нет: сохраняем текущие
+        mark_dirty(urgent=True)
     login_tmp.pop(message.from_user.id, None)
     await state.clear()
     try:
@@ -837,6 +1105,8 @@ async def main():
         print("ВНИМАНИЕ: переменная ALLOWED_CHAT_IDS пустая, бот не работает ни в одном чате")
     load_settings()
     await start_userbot()
+    await storage_load()
+    asyncio.create_task(storage_loop())
     await start_web()
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
