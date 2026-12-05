@@ -7,7 +7,7 @@ import random
 import re
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -15,7 +15,8 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
@@ -96,13 +97,19 @@ settings = {
 auto_state = {"on": True}  # автовыдача подарков, переключается в админ-панели
 
 
-stats: dict = {}  # день -> {id игрока: {"n": круток, "u": username, "f": имя}}
+stats: dict = {}   # день -> {id игрока: {"n": круток, "u": username, "f": имя}}
+totals: dict = {}  # за всё время: {id игрока: {"n": круток, "u": username, "f": имя}}
+stats_cfg = {"period": "day", "every": 2, "limit": 10}  # настройки закреплённой статистики
+pinned: dict[int, int] = {}  # чат -> id закреплённого сообщения со статистикой
 store_state = {"dirty": False, "urgent": False, "last": 0.0}
 data_msg = {"id": None}
 
 
 def snapshot() -> dict:
-    return {"settings": settings, "auto": auto_state["on"], "stats": stats}
+    return {
+        "settings": settings, "auto": auto_state["on"], "stats": stats,
+        "totals": totals, "stats_cfg": stats_cfg, "pinned": pinned,
+    }
 
 
 def apply_data(data: dict):
@@ -119,6 +126,35 @@ def apply_data(data: dict):
     if isinstance(st, dict):
         stats.clear()
         stats.update(st)
+    tt = data.get("totals")
+    if isinstance(tt, dict):
+        totals.clear()
+        totals.update(tt)
+    elif stats and not totals:  # старые данные: собираем общий счётчик из дней
+        for users in stats.values():
+            for uid, r in users.items():
+                a = totals.setdefault(uid, {"n": 0, "u": "", "f": ""})
+                a["n"] += r["n"]
+                a["u"] = r.get("u") or a["u"]
+                a["f"] = r.get("f") or a["f"]
+    cfg = data.get("stats_cfg")
+    if isinstance(cfg, dict):
+        if cfg.get("period") in ("day", "week", "month", "all"):
+            stats_cfg["period"] = cfg["period"]
+        for key, lo, hi in (("every", 1, 50), ("limit", 1, 30)):
+            try:
+                if lo <= int(cfg.get(key)) <= hi:
+                    stats_cfg[key] = int(cfg[key])
+            except Exception:
+                pass
+    pn = data.get("pinned")
+    if isinstance(pn, dict):
+        pinned.clear()
+        for k, v in pn.items():
+            try:
+                pinned[int(k)] = int(v)
+            except Exception:
+                pass
 
 
 def mark_dirty(urgent: bool = False):
@@ -417,6 +453,25 @@ async def storage_loop():
 
 
 # ================== СТАТИСТИКА КРУТОК ==================
+PERIOD_TITLES = {
+    "day": "за сегодня",
+    "week": "за 7 дней",
+    "month": "за 30 дней",
+    "all": "за всё время",
+}
+PERIOD_BUTTONS = {"day": "День", "week": "Неделя", "month": "Месяц", "all": "Всё время"}
+PERIOD_ALIASES = {
+    "day": "day", "день": "day", "сегодня": "day", "today": "day",
+    "week": "week", "неделя": "week", "7": "week",
+    "month": "month", "месяц": "month", "30": "month",
+    "all": "all", "все": "all", "всё": "all", "всего": "all",
+}
+spin_counter: dict[int, int] = {}   # крутки с прошлого обновления закреплённого сообщения
+refreshing: set[int] = set()
+last_edit: dict[int, float] = {}
+last_top: dict[int, float] = {}
+
+
 def now_local() -> datetime:
     try:
         return datetime.now(ZoneInfo(TIMEZONE))
@@ -424,23 +479,48 @@ def now_local() -> datetime:
         return datetime.utcnow()
 
 
-def record_spin(user):
-    day = now_local().strftime("%Y-%m-%d")
-    rec = stats.setdefault(day, {}).setdefault(str(user.id), {"n": 0, "u": "", "f": ""})
+def _bump(bucket: dict, user):
+    rec = bucket.setdefault(str(user.id), {"n": 0, "u": "", "f": ""})
     rec["n"] += 1
     rec["u"] = user.username or ""
     rec["f"] = user.full_name
-    for old_day in sorted(stats)[:-7]:  # храним последние 7 дней
+
+
+def record_spin(user):
+    day = now_local().strftime("%Y-%m-%d")
+    _bump(stats.setdefault(day, {}), user)
+    _bump(totals, user)  # общий счётчик за всё время
+    for old_day in sorted(stats)[:-31]:  # по дням храним 31 день
         stats.pop(old_day, None)
     mark_dirty()
 
 
-def top_text(limit: int = 10) -> str:
+def aggregate(period: str) -> dict:
+    if period == "all":
+        return totals
+    days = {"day": 1, "week": 7, "month": 30}[period]
+    cutoff = (now_local() - timedelta(days=days - 1)).strftime("%Y-%m-%d")
+    agg: dict = {}
+    for day, users in stats.items():
+        if day < cutoff:
+            continue
+        for uid, r in users.items():
+            a = agg.setdefault(uid, {"n": 0, "u": "", "f": ""})
+            a["n"] += r["n"]
+            a["u"] = r.get("u") or a["u"]
+            a["f"] = r.get("f") or a["f"]
+    return agg
+
+
+def top_text(period: str | None = None, limit: int | None = None) -> str:
+    period = period if period in PERIOD_TITLES else stats_cfg["period"]
+    limit = limit or stats_cfg["limit"]
     now = now_local()
-    users = stats.get(now.strftime("%Y-%m-%d"), {})
-    ranked = sorted(users.values(), key=lambda r: -r["n"])[:limit]
+    users = aggregate(period)
+    head = f"<b>Топ круток {PERIOD_TITLES[period]}</b>"
+    ranked = sorted(users.values(), key=lambda r: (-r["n"], r.get("f", "")))[:limit]
     if not ranked:
-        return f"<b>Топ круток за сегодня</b>\n<i>{now:%d.%m.%Y}</i>\n\n<i>Пока никто не крутил.</i>"
+        return f"{head}\n\n<i>Пока никто не крутил.</i>"
     rows = []
     for i, r in enumerate(ranked, 1):
         name = html.escape(r["f"] or r["u"] or "?")
@@ -449,10 +529,54 @@ def top_text(limit: int = 10) -> str:
         rows.append(f"{i}. {name} — <b>{r['n']}</b>")
     total = sum(r["n"] for r in users.values())
     return (
-        f"<b>Топ круток за сегодня</b>\n<i>{now:%d.%m.%Y}</i>\n\n"
-        "<blockquote>" + "\n".join(rows) + "</blockquote>\n\n"
-        f"<i>Всего круток: {total}, участников: {len(users)}</i>"
+        f"{head}\n\n<blockquote>" + "\n".join(rows) + "</blockquote>\n\n"
+        f"<i>Всего круток: {total}, участников: {len(users)}</i>\n"
+        f"<i>Обновлено: {now:%d.%m.%Y %H:%M}</i>"
     )
+
+
+async def refresh_pinned(chat_id: int):
+    """Обновляет закреплённое сообщение со статистикой (не чаще раза в 3 секунды)."""
+    try:
+        mid = pinned.get(chat_id)
+        if not mid:
+            return
+        wait = 3 - (time.time() - last_edit.get(chat_id, 0))
+        if wait > 0:
+            await asyncio.sleep(wait)
+        try:
+            await bot.edit_message_text(top_text(), chat_id=chat_id, message_id=mid)
+        except TelegramBadRequest as e:
+            msg = str(e).lower()
+            if "not modified" in msg:
+                pass
+            elif "not found" in msg or "message_id_invalid" in msg or "can't be edited" in msg:
+                pinned.pop(chat_id, None)  # сообщение удалили вручную
+                mark_dirty(urgent=True)
+            else:
+                print("refresh error:", e)
+        except Exception as e:
+            print("refresh error:", e)
+        last_edit[chat_id] = time.time()
+    finally:
+        refreshing.discard(chat_id)
+
+
+def schedule_refresh(chat_id: int):
+    if chat_id in refreshing or chat_id not in pinned:
+        return
+    refreshing.add(chat_id)
+    asyncio.create_task(refresh_pinned(chat_id))
+
+
+def note_spin(chat_id: int):
+    """Каждые N круток обновляет закреплённую статистику."""
+    if chat_id not in pinned:
+        return
+    spin_counter[chat_id] = spin_counter.get(chat_id, 0) + 1
+    if spin_counter[chat_id] >= stats_cfg["every"]:
+        spin_counter[chat_id] = 0
+        schedule_refresh(chat_id)
 
 
 # ================== ИГРА В ГРУППЕ ==================
@@ -469,6 +593,7 @@ async def on_slot(message: Message):
         return
     if message.from_user and not message.from_user.is_bot:
         record_spin(message.from_user)  # считаем все крутки, не только выигрышные
+        note_spin(message.chat.id)      # каждые N круток обновляется закреплённая статистика
     mode = COMBOS.get(message.dice.value)
     if not mode:  # остальные комбинации не работают
         return
@@ -921,22 +1046,162 @@ async def adm_2fa(message: Message):
     asyncio.create_task(delete_later(sent))
 
 
-@dp.message(Command("top"), ADM)
-async def cmd_top(message: Message):
-    await message.answer(top_text())
+@dp.message(Command("top"))
+async def cmd_top(message: Message, command: CommandObject):
+    """Топ круток: в привязанном чате для всех, в личке только для админов."""
+    chat = message.chat
+    is_admin = bool(message.from_user and message.from_user.id in ADMIN_IDS)
+    if chat.type in GROUPS:
+        if chat.id not in ALLOWED_CHAT_IDS:
+            return
+        if not is_admin:  # защита от флуда: не чаще раза в 10 секунд
+            if time.time() - last_top.get(chat.id, 0) < 10:
+                return
+            last_top[chat.id] = time.time()
+    elif not is_admin:
+        return
+    arg = (command.args or "").strip().lower()
+    period = PERIOD_ALIASES.get(arg) if arg else None
+    if arg and not period:
+        await message.answer(
+            "<b>Период:</b> <code>/top</code>, <code>/top неделя</code>, "
+            "<code>/top месяц</code>, <code>/top все</code>"
+        )
+        return
+    await message.answer(top_text(period))
 
 
-@dp.callback_query(F.data == "adm:stats", ADM)
-async def adm_stats(call: CallbackQuery):
-    kb = InlineKeyboardBuilder()
-    kb.button(text="Обновить", callback_data="adm:stats")
-    kb.button(text="Назад", callback_data="adm:menu")
-    kb.adjust(1)
+@dp.message(Command("pintop"), F.chat.type.in_(GROUPS), ADM)
+async def cmd_pintop(message: Message, command: CommandObject):
+    chat_id = message.chat.id
+    if chat_id not in ALLOWED_CHAT_IDS:
+        return
+    arg = (command.args or "").strip().lower()
+    if arg:
+        period = PERIOD_ALIASES.get(arg)
+        if not period:
+            await message.answer("<b>Период:</b> день, неделя, месяц или все")
+            return
+        stats_cfg["period"] = period
+    old = pinned.pop(chat_id, None)
+    if old:
+        try:
+            await bot.unpin_chat_message(chat_id, old)
+        except Exception:
+            pass
+    sent = await message.answer(top_text())
+    pinned[chat_id] = sent.message_id
+    spin_counter[chat_id] = 0
+    mark_dirty(urgent=True)
     try:
-        await call.message.edit_text(top_text(), reply_markup=kb.as_markup())
+        await bot.pin_chat_message(chat_id, sent.message_id, disable_notification=True)
+    except Exception as e:
+        print("pin error:", e)
+        await message.answer(
+            "<b>Не удалось закрепить</b>\n"
+            "<blockquote><i>Дай боту право закреплять сообщения (админ-права). "
+            "Статистика всё равно будет обновляться в этом сообщении.</i></blockquote>"
+        )
+
+
+@dp.message(Command("unpintop"), F.chat.type.in_(GROUPS), ADM)
+async def cmd_unpintop(message: Message):
+    chat_id = message.chat.id
+    mid = pinned.pop(chat_id, None)
+    mark_dirty(urgent=True)
+    if not mid:
+        await message.answer("<i>Закреплённой статистики в этом чате нет.</i>")
+        return
+    try:
+        await bot.unpin_chat_message(chat_id, mid)
+    except Exception:
+        pass
+    await message.answer("<b>Статистика откреплена</b>, автообновление выключено.")
+
+
+def stats_kb(period: str):
+    kb = InlineKeyboardBuilder()
+    for p, t in PERIOD_BUTTONS.items():
+        kb.button(text=("• " if p == period else "") + t, callback_data=f"adm:stats:{p}")
+    kb.button(text="Настройки статистики", callback_data="adm:sset")
+    kb.button(text="Назад", callback_data="adm:menu")
+    kb.adjust(2, 2, 1, 1)
+    return kb.as_markup()
+
+
+@dp.callback_query(F.data.startswith("adm:stats"), ADM)
+async def adm_stats(call: CallbackQuery):
+    parts = call.data.split(":")
+    period = parts[2] if len(parts) > 2 and parts[2] in PERIOD_TITLES else stats_cfg["period"]
+    try:
+        await call.message.edit_text(top_text(period), reply_markup=stats_kb(period))
         await call.answer()
     except Exception:
         await call.answer("Без изменений")
+
+
+def sset_text() -> str:
+    return (
+        "<b>Настройки статистики</b>\n\n"
+        f"<blockquote><b>Период в закреплённом сообщении:</b> {PERIOD_TITLES[stats_cfg['period']]}\n"
+        f"<b>Обновление:</b> каждые {stats_cfg['every']} крутки\n"
+        f"<b>Игроков в топе:</b> {stats_cfg['limit']}\n"
+        f"<b>Закреплено в чатах:</b> {len(pinned)}</blockquote>\n\n"
+        "<i>Закрепить статистику в чате: команда /pintop (админ в чате). "
+        "Открепить: /unpintop. Топ для всех: /top, /top неделя, /top месяц, /top все.</i>"
+    )
+
+
+def sset_kb():
+    kb = InlineKeyboardBuilder()
+    for p, t in PERIOD_BUTTONS.items():
+        mark = "• " if stats_cfg["period"] == p else ""
+        kb.button(text=f"{mark}{t}", callback_data=f"adm:sp:period:{p}")
+    for n in (1, 2, 3, 5, 10):
+        mark = "• " if stats_cfg["every"] == n else ""
+        kb.button(text=f"{mark}каждые {n}", callback_data=f"adm:sp:every:{n}")
+    for n in (5, 10, 15, 20):
+        mark = "• " if stats_cfg["limit"] == n else ""
+        kb.button(text=f"{mark}топ {n}", callback_data=f"adm:sp:limit:{n}")
+    kb.button(text="Обновить закреплённое", callback_data="adm:sref")
+    kb.button(text="Назад", callback_data="adm:stats")
+    kb.adjust(2, 2, 3, 2, 2, 1, 1)
+    return kb.as_markup()
+
+
+@dp.callback_query(F.data == "adm:sset", ADM)
+async def adm_sset(call: CallbackQuery):
+    await call.message.edit_text(sset_text(), reply_markup=sset_kb())
+    await call.answer()
+
+
+@dp.callback_query(F.data == "adm:sref", ADM)
+async def adm_sref(call: CallbackQuery):
+    for chat_id in list(pinned):
+        schedule_refresh(chat_id)
+    await call.answer("Обновляю" if pinned else "Нет закреплённых сообщений")
+
+
+@dp.callback_query(F.data.startswith("adm:sp:"), ADM)
+async def adm_sp(call: CallbackQuery):
+    _, _, key, val = call.data.split(":")
+    if key == "period" and val in PERIOD_TITLES:
+        stats_cfg["period"] = val
+    elif key == "every" and val.isdigit() and 1 <= int(val) <= 50:
+        stats_cfg["every"] = int(val)
+    elif key == "limit" and val.isdigit() and 1 <= int(val) <= 30:
+        stats_cfg["limit"] = int(val)
+    else:
+        await call.answer()
+        return
+    mark_dirty(urgent=True)
+    for chat_id in list(pinned):  # закреплённое сообщение сразу показывает новый период
+        schedule_refresh(chat_id)
+    try:
+        await call.message.edit_text(sset_text(), reply_markup=sset_kb())
+    except Exception:
+        pass
+    await call.answer("Сохранено")
 
 
 @dp.callback_query(F.data.startswith("adm:all:"), ADM)
