@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 from datetime import datetime
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from aiohttp import web
@@ -20,7 +21,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from telethon import TelegramClient, events
-from telethon.errors import SessionPasswordNeededError
+from telethon.errors import FloodWaitError, SessionPasswordNeededError
 from telethon.extensions import html as tl_html
 from telethon.sessions import StringSession
 from telethon.tl.functions.payments import (
@@ -296,6 +297,40 @@ async def resolve_peer(user, chat_id: int):
     return None
 
 
+REVIEW_PLAIN = re.sub(r"<[^>]+>", "", GIFT_TEXT_HTML)  # тот же текст без оформления
+# ошибки, при которых повторять отправку бессмысленно (закрыты ЛС, лимит Telegram и т.п.)
+HARD_DM_ERRORS = ("PeerFlood", "UserPrivacyRestricted", "UserIsBlocked", "InputUserDeactivated", "UserDeactivated")
+
+
+async def send_review(peer) -> str | None:
+    """Отправляет победителю текст про отзыв сразу после подарка.
+    Возвращает None при успехе или причину ошибки."""
+    last = "неизвестная ошибка"
+    for attempt in range(3):
+        try:
+            await ub.send_message(peer, GIFT_TEXT_HTML, parse_mode="html")
+            return None
+        except FloodWaitError as e:
+            last = f"лимит Telegram, ждать {e.seconds} сек"
+            if e.seconds > 20:
+                break
+            await asyncio.sleep(e.seconds + 1)
+        except Exception as e:
+            last = f"{type(e).__name__}: {str(e)[:100]}"
+            print("dm error:", last)
+            if any(k in type(e).__name__ for k in HARD_DM_ERRORS):
+                break
+            try:  # возможно, не прошло оформление: шлём тот же текст без него
+                await ub.send_message(peer, REVIEW_PLAIN)
+                return None
+            except Exception as e2:
+                last = f"{type(e2).__name__}: {str(e2)[:100]}"
+                if any(k in type(e2).__name__ for k in HARD_DM_ERRORS):
+                    break
+                await asyncio.sleep(1.5)
+    return last
+
+
 async def auto_gift(user, prize: str, chat_id: int) -> tuple[bool, str, str | None]:
     """Аккаунт выдачи покупает подарок за свои звёзды и отправляет игроку."""
     if not auto_state["on"]:
@@ -322,13 +357,8 @@ async def auto_gift(user, prize: str, chat_id: int) -> tuple[bool, str, str | No
             await ub(SendStarsFormRequest(form_id=form.form_id, invoice=invoice))
         except Exception as e:
             return False, str(e)[:200], None
-    # сообщение победителю в личку (если не дойдёт, подарок уже отправлен)
-    dm_err = None
-    try:
-        await ub.send_message(peer, GIFT_TEXT_HTML, parse_mode="html")
-    except Exception as e:
-        dm_err = str(e)[:120] or "неизвестная ошибка"
-        print("dm error:", e)
+    # сразу после подарка: текст про отзыв тому же игроку (если не дойдёт, бот напишет его в чате)
+    dm_err = await send_review(peer)
     return True, f"{gift_emoji(gift) or ''} за {gift.stars} звёзд", dm_err
 
 
@@ -469,6 +499,9 @@ async def on_slot(message: Message):
     )
 
 
+pending_done: dict[str, dict] = {}  # заявки на ручную выдачу: id -> данные игрока
+
+
 async def notify_admins(call: CallbackQuery, prize: str, combo: str, auto_note: str, done: bool):
     user = call.from_user
     uname = f"@{user.username}" if user.username else "нет username"
@@ -487,7 +520,12 @@ async def notify_admins(call: CallbackQuery, prize: str, combo: str, auto_note: 
         text += f'\n\n<a href="{link}">Перейти к сообщению</a>'
     kb = InlineKeyboardBuilder()
     if not done:
-        kb.button(text="Выдано", callback_data="done")
+        req_id = uuid.uuid4().hex[:8]
+        pending_done[req_id] = {
+            "user": {"id": user.id, "username": user.username, "first_name": user.first_name},
+            "chat_id": chat.id,
+        }
+        kb.button(text="Выдано", callback_data=f"done:{req_id}")
     for admin_id in ADMIN_IDS:
         try:
             await bot.send_message(admin_id, text, reply_markup=kb.as_markup() if not done else None)
@@ -794,9 +832,22 @@ async def adm_clear(call: CallbackQuery):
     await call.answer("Призы очищены")
 
 
-@dp.callback_query(F.data == "done", ADM)
+@dp.callback_query(F.data.startswith("done"), ADM)
 async def adm_done(call: CallbackQuery):
-    await call.message.edit_text(call.message.html_text + "\n\n<b>Выдано</b>")
+    req_id = call.data.split(":", 1)[1] if ":" in call.data else ""
+    info = pending_done.pop(req_id, None)  # None: уже нажали или бот перезапускался
+    note = ""
+    if info and ub is not None:
+        peer = await resolve_peer(SimpleNamespace(**info["user"]), info["chat_id"])
+        if peer is None:
+            note = "Текст про отзыв не отправлен: аккаунт выдачи не видит игрока"
+        else:
+            err = await send_review(peer)
+            note = "Текст про отзыв отправлен игроку" if err is None else f"Текст про отзыв не отправлен: {err}"
+    text = call.message.html_text + "\n\n<b>Выдано</b>"
+    if note:
+        text += f"\n<i>{html.escape(note)}</i>"
+    await call.message.edit_text(text)
     await call.answer()
 
 
