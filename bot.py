@@ -44,6 +44,7 @@ from telethon.tl.functions.payments import (
     GetPaymentFormRequest,
     GetStarGiftsRequest,
     GetStarsStatusRequest,
+    GetStarsTransactionsRequest,
     SendStarsFormRequest,
 )
 from telethon.tl.types import (
@@ -144,7 +145,7 @@ totals: dict = {}  # за всё время: {id игрока: {"n": круто�
 stats_cfg = {"period": "day", "every": 2, "limit": 10}  # настройки закреплённой статистики
 pinned: dict[int, int] = {}  # чат -> id закреплённого сообщения со статистикой
 # расход звёзд на автоматически выданные подарки
-spent: dict = {"days": {}, "total": {"n": 0, "stars": 0, "by": {}}, "log": []}
+spent: dict = {"days": {}, "total": {"n": 0, "stars": 0, "by": {}}, "log": [], "synced": 0}
 store_state = {"dirty": False, "urgent": False, "last": 0.0}
 data_msg = {"id": None}
 
@@ -220,6 +221,7 @@ def apply_data(data: dict):
                 "by": {str(k): [int(v[0]), int(v[1])] for k, v in (t.get("by") or {}).items()},
             }
             spent["log"] = [e for e in (sp.get("log") or []) if isinstance(e, dict)][-200:]
+            spent["synced"] = int(sp.get("synced") or 0)
         except Exception as e:
             log.warning("не удалось прочитать данные о расходе: %s", e)
     pn = data.get("pinned")
@@ -1652,6 +1654,79 @@ async def finish_login(message: Message, state: FSMContext, client: TelegramClie
 
 
 # ================== РАСХОД ЗВЁЗД НА ПОДАРКИ ==================
+def tx_stars(t) -> int:
+    """Сумма транзакции в звёздах (со знаком) для разных версий схемы Telegram."""
+    a = getattr(t, "amount", None)
+    if a is None:
+        a = getattr(t, "stars", None)
+    return int(getattr(a, "amount", a) or 0)
+
+
+async def sync_spent() -> tuple[int, int]:
+    """Перечитывает историю звёзд аккаунта выдачи и пересобирает расход на подарки.
+    Берутся все подарки, купленные аккаунтом (и автоматические, и ручные)."""
+    if ub is None:
+        raise RuntimeError("аккаунт выдачи не подключён")
+    tz = now_local().tzinfo
+    days: dict = {}
+    by: dict = {}
+    items: list = []
+    n_total = stars_total = 0
+    offset = ""
+    for _ in range(60):  # до 6000 операций
+        res = await tg_call(
+            GetStarsTransactionsRequest(peer=InputPeerSelf(), offset=offset, limit=100, outbound=True), 40
+        )
+        users = {u.id: u for u in (getattr(res, "users", None) or [])}
+        for t in getattr(res, "history", None) or []:
+            gift = getattr(t, "stargift", None)
+            if gift is None:
+                continue  # не подарок
+            if getattr(t, "refund", False) or getattr(t, "failed", False) or getattr(t, "pending", False):
+                continue
+            if getattr(t, "stargift_upgrade", False):
+                continue
+            signed = tx_stars(t)
+            if signed > 0:  # входящее (например, продажа подарка), не расход
+                continue
+            amount = abs(signed)
+            if amount == 0:
+                continue
+            d = t.date
+            dt = d if isinstance(d, datetime) else datetime.fromtimestamp(int(d), timezone.utc)
+            day = dt.astimezone(tz).strftime("%Y-%m-%d")
+            rec = days.setdefault(day, {"n": 0, "stars": 0})
+            rec["n"] += 1
+            rec["stars"] += amount
+            emoji = gift_emoji(gift) or "?"
+            b = by.setdefault(emoji, [0, 0])
+            b[0] += 1
+            b[1] += amount
+            n_total += 1
+            stars_total += amount
+            peer = getattr(getattr(t, "peer", None), "peer", None)
+            uid = getattr(peer, "user_id", 0) or 0
+            u = users.get(uid)
+            items.append({
+                "t": int(dt.timestamp()), "u": uid,
+                "f": ((getattr(u, "first_name", "") or "") if u else "")[:25],
+                "n": (getattr(u, "username", "") or "") if u else "",
+                "p": f"подарок {emoji}" if emoji != "?" else "подарок",
+                "e": "" if emoji == "?" else emoji, "s": amount,
+            })
+        offset = getattr(res, "next_offset", "") or ""
+        if not offset:
+            break
+    items.sort(key=lambda e: e["t"])
+    spent["days"] = days
+    spent["total"] = {"n": n_total, "stars": stars_total, "by": by}
+    spent["log"] = items[-200:]
+    spent["synced"] = int(time.time())
+    mark_dirty(urgent=True)
+    log.info("Расход пересчитан по истории аккаунта: %s подарков, %s звёзд", n_total, stars_total)
+    return n_total, stars_total
+
+
 def record_spent(emoji: str | None, stars: int, user, prize: str):
     """Записывает автоматически отправленный подарок: сколько звёзд потрачено и кому."""
     day = now_local().strftime("%Y-%m-%d")
@@ -1710,7 +1785,11 @@ def spent_text() -> str:
     if by:
         by_gift = "\n".join(f"{html.escape(e)} × {n}: <b>{st}</b> ⭐" for e, (n, st) in by)
         text += f"\n\n<b>По подаркам (всё время):</b>\n<blockquote>{by_gift}</blockquote>"
-    text += "\n\n<i>Считаются только подарки, отправленные автоматически.</i>"
+    if spent.get("synced"):
+        when = datetime.fromtimestamp(spent["synced"], now.tzinfo).strftime("%d.%m %H:%M")
+        text += f"\n\n<i>Считаются подарки, купленные аккаунтом выдачи. Сверка с историей: {when}. Новые подарки добавляются сами.</i>"
+    else:
+        text += "\n\n<i>Новые подарки добавляются сами. Кнопка «Пересчитать» подтянет прошлые из истории аккаунта.</i>"
     return text
 
 
@@ -1733,14 +1812,38 @@ def spent_kb(log_view: bool = False):
         kb.button(text="Сводка", callback_data="adm:spent")
     else:
         kb.button(text="Последние выдачи", callback_data="adm:spentlog")
+    kb.button(text="Пересчитать по истории", callback_data="adm:spentsync")
     kb.button(text="Назад", callback_data="adm:menu")
     kb.adjust(1)
     return kb.as_markup()
 
 
+async def run_sync() -> str:
+    """Пересчёт по истории с понятным результатом для админа."""
+    try:
+        n, stars = await asyncio.wait_for(sync_spent(), 150)
+    except Exception as e:
+        log.warning("sync error: %s", err_text(e))
+        return f"Не удалось пересчитать: {err_text(e)}"
+    return f"Пересчитано по истории аккаунта: {n} подарков на {stars} ⭐"
+
+
 @dp.message(Command("stars"), PRIV, ADM)
-async def cmd_stars(message: Message):
+async def cmd_stars(message: Message, command: CommandObject):
+    note = ""
+    if (command.args or "").strip().lower() in ("sync", "пересчитать", "пересчет", "пересчёт"):
+        wait = await message.answer("<i>Считаю по истории аккаунта выдачи…</i>")
+        note = f"<i>{html.escape(await run_sync())}</i>\n\n"
+        await safe_edit(wait, note + spent_text(), reply_markup=spent_kb())
+        return
     await message.answer(spent_text(), reply_markup=spent_kb())
+
+
+@dp.callback_query(F.data == "adm:spentsync", ADM)
+async def adm_spentsync(call: CallbackQuery):
+    await call.answer("Считаю по истории аккаунта…")
+    result = await run_sync()
+    await safe_edit(call.message, f"<i>{html.escape(result)}</i>\n\n" + spent_text(), reply_markup=spent_kb())
 
 
 @dp.callback_query(F.data == "adm:spent", ADM)
@@ -1798,6 +1901,9 @@ async def init_services():
         await start_userbot()
         if ub is not None:
             await storage_load()
+            if spent["total"]["n"] == 0:  # данных о расходе нет: считаем по истории аккаунта
+                log.info("Расход пуст, пересчитываю по истории аккаунта")
+                log.info(await run_sync())
         spawn(storage_loop())
     except Exception:
         log.exception("Ошибка при запуске аккаунта выдачи")
