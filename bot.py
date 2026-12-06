@@ -9,6 +9,7 @@ import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -25,6 +26,7 @@ from aiogram.types import (
     CallbackQuery,
     ChatMemberUpdated,
     ErrorEvent,
+    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -93,10 +95,13 @@ USERBOT_START_DELAY = int(os.environ.get("USERBOT_START_DELAY", "15") or 0)
 SELF_URL = os.environ.get("SELF_URL") or os.environ.get("RENDER_EXTERNAL_URL", "")
 GROUPS = ("group", "supergroup")
 # Текст про отзыв: идёт в подписи к подарку (HTML: <b> жирный, <i> курсив, <u> подчёркнутый)
+REVIEW_USER = "@lutootz"
+GIFT_NOTE = "Поздравляю с выигрышем!"  # самая короткая подпись (запасной вариант)
 GIFT_TEXT_HTML = (
     "🎉 <b>Поздравляю с выигрышем!</b>\n\n"
-    "<i>Оставьте, пожалуйста, отзыв со скриншотом тут</i> — <b>@lutootz</b>"
+    f"<i>Оставьте, пожалуйста, отзыв со скриншотом тут</i> — <b>{REVIEW_USER}</b>"
 )
+MEDIA_DIR = Path(__file__).resolve().parent / "media"  # видео для бонуса: bonus_win.mp4, bonus_lose.mp4
 MAX_CELLS = 25
 SETTINGS_FILE = "settings.json"
 
@@ -146,6 +151,12 @@ stats_cfg = {"period": "day", "every": 2, "limit": 10}  # настройки з�
 pinned: dict[int, int] = {}  # чат -> id закреплённого сообщения со статистикой
 # расход звёзд на автоматически выданные подарки
 spent: dict = {"days": {}, "total": {"n": 0, "stars": 0, "by": {}}, "log": [], "synced": 0}
+# бонус за серию круток без комбинации
+bonus: dict = {
+    "on": True, "every": 15, "chance": 10, "prize": "🧸 Мишка", "auto": True,
+    "win_video": "", "lose_video": "",
+}
+streaks: dict[str, int] = {}  # id игрока -> крутки подряд без комбинации
 store_state = {"dirty": False, "urgent": False, "last": 0.0}
 data_msg = {"id": None}
 
@@ -154,6 +165,7 @@ def snapshot() -> dict:
     return {
         "settings": settings, "auto": auto_state["on"], "stats": stats,
         "totals": totals, "stats_cfg": stats_cfg, "pinned": pinned, "spent": spent,
+        "bonus": bonus, "streaks": streaks,
     }
 
 
@@ -224,6 +236,29 @@ def apply_data(data: dict):
             spent["synced"] = int(sp.get("synced") or 0)
         except Exception as e:
             log.warning("не удалось прочитать данные о расходе: %s", e)
+    bn = data.get("bonus")
+    if isinstance(bn, dict):
+        try:
+            bonus["on"] = bool(bn.get("on", bonus["on"]))
+            bonus["auto"] = bool(bn.get("auto", bonus["auto"]))
+            if 2 <= int(bn.get("every", 0)) <= 200:
+                bonus["every"] = int(bn["every"])
+            if 1 <= int(bn.get("chance", 0)) <= 100:
+                bonus["chance"] = int(bn["chance"])
+            bonus["prize"] = str(bn.get("prize") or bonus["prize"])[:60]
+            bonus["win_video"] = str(bn.get("win_video") or "")
+            bonus["lose_video"] = str(bn.get("lose_video") or "")
+        except Exception as e:
+            log.warning("не удалось прочитать настройки бонуса: %s", e)
+    sk = data.get("streaks")
+    if isinstance(sk, dict):
+        streaks.clear()
+        for k, v in sk.items():
+            try:
+                if int(v) > 0:
+                    streaks[str(k)] = int(v)
+            except Exception:
+                pass
     pn = data.get("pinned")
     if isinstance(pn, dict):
         pinned.clear()
@@ -438,6 +473,8 @@ async def resolve_peer(user, chat_id: int):
 
 
 REVIEW_PLAIN = re.sub(r"<[^>]+>", "", GIFT_TEXT_HTML)  # тот же текст без оформления
+REVIEW_SHORT = f"Поздравляю с выигрышем! Отзыв со скриншотом: {REVIEW_USER}"
+caption_state = {"i": 0}  # с какого варианта подписи начинать (последний рабочий)
 # ошибки, при которых повторять отправку бессмысленно (закрыты ЛС, лимит Telegram и т.п.)
 HARD_DM_ERRORS = ("PeerFlood", "UserPrivacyRestricted", "UserIsBlocked", "InputUserDeactivated", "UserDeactivated")
 
@@ -492,11 +529,19 @@ async def auto_gift(user, prize: str, chat_id: int) -> tuple[bool, str]:
         peer = await resolve_peer(user, chat_id)
         if peer is None:
             return False, "аккаунт выдачи не видит игрока (его нет в чате или он не писал)"
-        # сначала подпись с оформлением, если Telegram её не принял, то обычным текстом
+        # подпись к подарку: от полной к простой, начиная с последней рабочей
+        # (Telegram иногда отклоняет длинную или оформленную подпись: STARGIFT_MESSAGE_INVALID)
         cap_text, cap_entities = tl_html.parse(GIFT_TEXT_HTML)
-        variants = [(cap_text, cap_entities), (REVIEW_PLAIN, [])]
+        variants = [
+            (cap_text, cap_entities, True),                  # с оформлением
+            (REVIEW_PLAIN, [], True),                         # обычный текст
+            (" ".join(REVIEW_PLAIN.split()), [], True),       # в одну строку
+            (REVIEW_SHORT, [], True),                         # коротко
+            (GIFT_NOTE, [], False),                           # минимум: текст про отзыв уйдёт отдельно
+        ]
         last_err = ""
-        for text, ents in variants:
+        for i in range(min(caption_state["i"], len(variants) - 1), len(variants)):
+            text, ents, full = variants[i]
             try:
                 invoice = InputInvoiceStarGift(
                     peer=peer,
@@ -505,20 +550,25 @@ async def auto_gift(user, prize: str, chat_id: int) -> tuple[bool, str]:
                 )
                 form = await tg_call(GetPaymentFormRequest(invoice=invoice))
                 await tg_call(SendStarsFormRequest(form_id=form.form_id, invoice=invoice), 45)
-                log.info("Подарок %s отправлен игроку %s", gift_emoji(gift), user.id)
+                log.info("Подарок %s отправлен игроку %s (подпись: вариант %s)", gift_emoji(gift), user.id, i + 1)
+                caption_state["i"] = i
                 try:
                     record_spent(gift_emoji(gift), int(gift.stars), user, prize)
                 except Exception:
                     log.exception("не удалось записать расход")
-                return True, f"{gift_emoji(gift) or ''} за {gift.stars} звёзд"
+                extra = ""
+                if not full:  # в подписи только поздравление: текст про отзыв отдельным сообщением
+                    err = await send_review(peer)
+                    extra = ", текст про отзыв отправлен в личку" if err is None else f", текст про отзыв не доставлен ({err})"
+                return True, f"{gift_emoji(gift) or ''} за {gift.stars} звёзд{extra}"
             except asyncio.TimeoutError:
                 # ответа нет, а подарок мог уйти: повторять нельзя (двойная покупка)
                 return False, "Telegram не ответил вовремя, подарок мог уйти: проверь вручную"
             except RPCError as e:
                 last_err = str(e)[:200] or type(e).__name__
-                log.warning("gift error: %s", last_err)
+                log.warning("gift error (подпись %s): %s", i + 1, last_err)
                 if any(k in last_err.upper() for k in HARD_GIFT_ERRORS):
-                    break  # повтор без оформления ничего не изменит
+                    break  # другая подпись ничего не изменит
             except Exception as e:  # сбой связи и прочее: тоже не повторяем
                 log.warning("gift error: %s", err_text(e))
                 return False, f"сбой связи ({err_text(e)}), подарок мог уйти: проверь вручную"
@@ -793,8 +843,14 @@ async def on_slot(message: Message):
     record_spin(user)         # считаем все крутки, не только выигрышные
     note_spin(message.chat.id)  # каждые N круток обновляется закреплённая статистика
     mode = COMBOS.get(message.dice.value)
-    if not mode:  # остальные комбинации не работают
+    if not mode:  # комбинации нет: идёт серия для бонуса
+        try:
+            await bonus_progress(message, user)
+        except Exception:
+            log.exception("bonus_progress")
         return
+    if streaks.pop(str(user.id), None) is not None:  # выбил комбинацию: серия начинается заново
+        mark_dirty()
     combo_name = MODE_TITLES[mode]
 
     game_id = uuid.uuid4().hex[:8]
@@ -925,6 +981,8 @@ class Edit(StatesGroup):
     cells = State()
     prize = State()
     prizes_all = State()
+    bonus_prize = State()
+    bonus_video = State()
 
 
 def main_text() -> str:
@@ -952,6 +1010,7 @@ def main_kb():
     )
     kb.button(text="Статистика круток", callback_data="adm:stats")
     kb.button(text="Расход звёзд", callback_data="adm:spent")
+    kb.button(text="Бонус за серию круток", callback_data="adm:bonus")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -1856,6 +1915,224 @@ async def adm_spent(call: CallbackQuery):
 async def adm_spentlog(call: CallbackQuery):
     await safe_edit(call.message, spent_log_text(), reply_markup=spent_kb(True))
     await call.answer()
+
+
+# ================== БОНУС ЗА СЕРИЮ КРУТОК ==================
+def video_state(kind: str) -> str:
+    if bonus[f"{kind}_video"]:
+        return "загружено в бота"
+    if (MEDIA_DIR / f"bonus_{kind}.mp4").exists():
+        return "из файла"
+    return "нет (будет только текст)"
+
+
+def bonus_text() -> str:
+    return (
+        "<b>Бонус за серию круток</b>\n\n<blockquote>"
+        f"<b>Статус:</b> {'включён' if bonus['on'] else 'выключен'}\n"
+        f"<b>Серия:</b> {bonus['every']} круток без комбинации\n"
+        f"<b>Шанс приза:</b> {bonus['chance']}%\n"
+        f"<b>Приз:</b> {html.escape(bonus['prize'])}\n"
+        f"<b>Автовыдача бонуса:</b> {'включена' if bonus['auto'] else 'выключена'}\n"
+        f"<b>Видео «выигрыш»:</b> {video_state('win')}\n"
+        f"<b>Видео «ничего»:</b> {video_state('lose')}</blockquote>\n\n"
+        f"<i>Игроков с незавершённой серией: {len(streaks)}. Комбинация обнуляет серию.</i>"
+    )
+
+
+def bonus_kb():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Выключить" if bonus["on"] else "Включить", callback_data="adm:bn:on")
+    kb.button(text="Автовыдача: " + ("выключить" if bonus["auto"] else "включить"), callback_data="adm:bn:auto")
+    for n in (10, 15, 20, 30):
+        kb.button(text=f"{'• ' if bonus['every'] == n else ''}{n} круток", callback_data=f"adm:bn:every:{n}")
+    for n in (5, 10, 20, 30, 50):
+        kb.button(text=f"{'• ' if bonus['chance'] == n else ''}{n}%", callback_data=f"adm:bn:chance:{n}")
+    kb.button(text="Изменить приз", callback_data="adm:bn:prize")
+    kb.button(text="Видео: выигрыш", callback_data="adm:bn:vid:win")
+    kb.button(text="Видео: ничего", callback_data="adm:bn:vid:lose")
+    kb.button(text="Сбросить счётчики серий", callback_data="adm:bn:reset")
+    kb.button(text="Назад", callback_data="adm:menu")
+    kb.adjust(2, 4, 5, 1, 2, 1, 1)
+    return kb.as_markup()
+
+
+def bonus_cancel_kb():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Отмена", callback_data="adm:bonus")
+    return kb.as_markup()
+
+
+@dp.callback_query(F.data == "adm:bonus", ADM)
+async def adm_bonus(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await safe_edit(call.message, bonus_text(), reply_markup=bonus_kb())
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("adm:bn:"), ADM)
+async def adm_bn(call: CallbackQuery, state: FSMContext):
+    parts = call.data.split(":")
+    key = parts[2]
+    val = parts[3] if len(parts) > 3 else ""
+    if key == "on":
+        bonus["on"] = not bonus["on"]
+    elif key == "auto":
+        bonus["auto"] = not bonus["auto"]
+    elif key == "every" and val.isdigit() and 2 <= int(val) <= 200:
+        bonus["every"] = int(val)
+    elif key == "chance" and val.isdigit() and 1 <= int(val) <= 100:
+        bonus["chance"] = int(val)
+    elif key == "reset":
+        streaks.clear()
+    elif key == "prize":
+        await state.set_state(Edit.bonus_prize)
+        await safe_edit(
+            call.message,
+            "<b>Приз за бонус</b>\n\n<blockquote><i>Отправь название приза, например: 🧸 Мишка.\n"
+            "Для автовыдачи в названии должно быть слово (мишка, роза, букет) или эмодзи подарка.</i></blockquote>",
+            reply_markup=bonus_cancel_kb(),
+        )
+        await call.answer()
+        return
+    elif key == "vid" and val in ("win", "lose"):
+        await state.update_data(bn_kind=val)
+        await state.set_state(Edit.bonus_video)
+        title = "выигрыш (мишка)" if val == "win" else "«ничего»"
+        await safe_edit(
+            call.message,
+            f"<b>Видео: {title}</b>\n\n<blockquote><i>Отправь видео сообщением в этот чат.</i></blockquote>",
+            reply_markup=bonus_cancel_kb(),
+        )
+        await call.answer()
+        return
+    else:
+        await call.answer()
+        return
+    mark_dirty(urgent=True)
+    await safe_edit(call.message, bonus_text(), reply_markup=bonus_kb())
+    await call.answer("Сохранено")
+
+
+@dp.message(Edit.bonus_prize, PRIV, ADM, F.text, ~F.text.startswith("/"))
+async def bn_prize_input(message: Message, state: FSMContext):
+    name = (message.text or "").strip()[:60]
+    if not name:
+        await message.answer("<b>Нужно название приза</b>")
+        return
+    bonus["prize"] = name
+    mark_dirty(urgent=True)
+    await state.clear()
+    await message.answer(bonus_text(), reply_markup=bonus_kb())
+
+
+@dp.message(Edit.bonus_video, PRIV, ADM, F.video | F.animation)
+async def bn_video_input(message: Message, state: FSMContext):
+    kind = (await state.get_data()).get("bn_kind", "win")
+    media = message.video or message.animation
+    bonus[f"{kind}_video"] = media.file_id
+    mark_dirty(urgent=True)
+    await state.clear()
+    await message.answer("<b>Видео сохранено</b>")
+    await message.answer(bonus_text(), reply_markup=bonus_kb())
+
+
+@dp.message(Edit.bonus_video, PRIV, ADM, ~F.text.startswith("/"))
+async def bn_video_wrong(message: Message):
+    await message.answer("<b>Нужно видео.</b> Отправь его файлом или отмени кнопкой.")
+
+
+def bonus_win_text(user, status: str) -> str:
+    return (
+        "🧸 <b>БОНУС ЗА СЕРИЮ!</b>\n\n"
+        f"<blockquote>{mention(user)}, {bonus['every']} круток без комбинации, "
+        f"и удача на твоей стороне!\n"
+        f"Выпал приз: <b><u>{html.escape(bonus['prize'])}</u></b></blockquote>\n\n{status}"
+    )
+
+
+def bonus_lose_text(user) -> str:
+    return (
+        "🎰 <b>БОНУС ЗА СЕРИЮ</b>\n\n"
+        f"<blockquote>{mention(user)}, {bonus['every']} круток без комбинации. "
+        f"На этот раз выпало ❌ <b>ничего</b>.</blockquote>\n\n"
+        "<i>Серия начинается заново, всё ещё впереди!</i>"
+    )
+
+
+async def send_bonus_video(message: Message, won: bool, caption: str):
+    """Отправляет видео с подписью. Если видео нет или оно не отправилось, то только текст."""
+    kind = "win" if won else "lose"
+    key = f"{kind}_video"
+    path = MEDIA_DIR / f"bonus_{kind}.mp4"
+    sources = []
+    if bonus[key]:
+        sources.append(("file_id", bonus[key]))
+    if path.exists():
+        sources.append(("file", FSInputFile(path)))
+    for how, src in sources:
+        try:
+            sent = await message.reply_video(src, caption=caption, supports_streaming=True)
+            if how == "file" and sent.video:  # запоминаем, чтобы дальше не грузить файл
+                bonus[key] = sent.video.file_id
+                mark_dirty(urgent=True)
+            return sent
+        except Exception as e:
+            log.warning("видео бонуса (%s) не отправилось: %s", how, err_text(e))
+    try:
+        return await message.reply(caption)
+    except Exception as e:
+        log.warning("бонус не отправился: %s", err_text(e))
+        return None
+
+
+async def edit_bonus_text(sent, text: str):
+    try:
+        if sent.video:
+            await sent.edit_caption(caption=text)
+        else:
+            await sent.edit_text(text)
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            log.warning("не удалось обновить подпись бонуса: %s", e)
+
+
+async def send_bonus(message: Message, user, won: bool):
+    if not won:
+        await send_bonus_video(message, False, bonus_lose_text(user))
+        return
+    prize = bonus["prize"]
+    manual = f"🔔 {PRIZE_GIVER}, <i>выдай приз!</i> 🎁"
+    sent = await send_bonus_video(message, True, bonus_win_text(user, "⏳ <i>Отправляю подарок…</i>" if bonus["auto"] else manual))
+    ok, info = False, "автовыдача для бонуса выключена, нужно выдать вручную"
+    if bonus["auto"]:
+        try:
+            ok, info = await auto_gift(user, prize, message.chat.id)
+        except Exception as e:
+            log.exception("auto_gift (бонус) упал")
+            ok, info = False, f"внутренняя ошибка: {err_text(e)}"
+        if sent:
+            await edit_bonus_text(sent, bonus_win_text(user, "🎁 <i>Приз отправлен автоматически</i>" if ok else manual))
+    where = SimpleNamespace(from_user=user, message=sent or message)
+    note = f"Выдано автоматически: {info}" if ok else f"Автовыдача не сработала: {info}"
+    await notify_admins(where, prize, f"Бонус за {bonus['every']} круток", note, done=ok)
+
+
+async def bonus_progress(message: Message, user):
+    """Спин без комбинации: серия растёт, на нужной крутке разыгрывается бонус."""
+    if not bonus["on"]:
+        return
+    key = str(user.id)
+    streaks[key] = streaks.get(key, 0) + 1
+    mark_dirty()
+    if streaks[key] < bonus["every"]:
+        return
+    streaks.pop(key, None)  # новый круг серии
+    won = random.random() * 100 < bonus["chance"]
+    try:
+        await send_bonus(message, user, won)
+    except Exception:
+        log.exception("ошибка бонуса за серию")
 
 
 # ================== ЗАПУСК, ОБСЛУЖИВАНИЕ, ОШИБКИ ==================
