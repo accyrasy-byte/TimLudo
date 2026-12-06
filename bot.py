@@ -21,7 +21,14 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, ChatMemberUpdated, ErrorEvent, Message
+from aiogram.types import (
+    CallbackQuery,
+    ChatMemberUpdated,
+    ErrorEvent,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from telethon import TelegramClient, events
 from telethon.errors import (
@@ -136,6 +143,8 @@ stats: dict = {}   # день -> {id игрока: {"n": круток, "u": user
 totals: dict = {}  # за всё время: {id игрока: {"n": круток, "u": username, "f": имя}}
 stats_cfg = {"period": "day", "every": 2, "limit": 10}  # настройки закреплённой статистики
 pinned: dict[int, int] = {}  # чат -> id закреплённого сообщения со статистикой
+# расход звёзд на автоматически выданные подарки
+spent: dict = {"days": {}, "total": {"n": 0, "stars": 0, "by": {}}, "log": []}
 store_state = {"dirty": False, "urgent": False, "last": 0.0}
 data_msg = {"id": None}
 
@@ -143,7 +152,7 @@ data_msg = {"id": None}
 def snapshot() -> dict:
     return {
         "settings": settings, "auto": auto_state["on"], "stats": stats,
-        "totals": totals, "stats_cfg": stats_cfg, "pinned": pinned,
+        "totals": totals, "stats_cfg": stats_cfg, "pinned": pinned, "spent": spent,
     }
 
 
@@ -198,6 +207,21 @@ def apply_data(data: dict):
                     stats_cfg[key] = int(cfg[key])
             except Exception:
                 pass
+    sp = data.get("spent")
+    if isinstance(sp, dict):
+        try:
+            t = sp.get("total") or {}
+            spent["days"] = {
+                str(d): {"n": int(v["n"]), "stars": int(v["stars"])}
+                for d, v in (sp.get("days") or {}).items()
+            }
+            spent["total"] = {
+                "n": int(t.get("n", 0)), "stars": int(t.get("stars", 0)),
+                "by": {str(k): [int(v[0]), int(v[1])] for k, v in (t.get("by") or {}).items()},
+            }
+            spent["log"] = [e for e in (sp.get("log") or []) if isinstance(e, dict)][-200:]
+        except Exception as e:
+            log.warning("не удалось прочитать данные о расходе: %s", e)
     pn = data.get("pinned")
     if isinstance(pn, dict):
         pinned.clear()
@@ -480,6 +504,10 @@ async def auto_gift(user, prize: str, chat_id: int) -> tuple[bool, str]:
                 form = await tg_call(GetPaymentFormRequest(invoice=invoice))
                 await tg_call(SendStarsFormRequest(form_id=form.form_id, invoice=invoice), 45)
                 log.info("Подарок %s отправлен игроку %s", gift_emoji(gift), user.id)
+                try:
+                    record_spent(gift_emoji(gift), int(gift.stars), user, prize)
+                except Exception:
+                    log.exception("не удалось записать расход")
                 return True, f"{gift_emoji(gift) or ''} за {gift.stars} звёзд"
             except asyncio.TimeoutError:
                 # ответа нет, а подарок мог уйти: повторять нельзя (двойная покупка)
@@ -695,6 +723,42 @@ games: dict[str, dict] = {}
 GAME_TTL = 6 * 3600  # через сколько секунд невостребованный джекпот сгорает
 
 
+def cell_label(prize: str | None, chosen: bool = False) -> str:
+    """Подпись открытой ячейки. Выбранная показывает приз, который выбили, остальные только эмодзи."""
+    if chosen:
+        return "❌ Пусто" if prize is None else prize[:14]
+    if prize is None:
+        return "❌"
+    m = re.match(r"[^\w\s]+", prize)  # эмодзи в начале названия
+    return m.group(0)[:4] if m else prize[:8]
+
+
+def reveal_markup(cells: list, chosen: int, styled: bool = True):
+    """Все ячейки открыты: выбранная зелёная и подписана призом, остальные красные."""
+    rows, row = [], []
+    for i, c in enumerate(cells):
+        extra = {"style": "success" if i == chosen else "danger"} if styled else {}
+        row.append(InlineKeyboardButton(text=cell_label(c, i == chosen), callback_data="noop", **extra))
+        if len(row) == 5:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def edit_reveal(msg, text: str, cells: list, chosen: int) -> bool:
+    """Показывает итог с открытыми ячейками. Если Telegram не принял цвета кнопок, то без цветов."""
+    if await safe_edit(msg, text, reply_markup=reveal_markup(cells, chosen)):
+        return True
+    return await safe_edit(msg, text, reply_markup=reveal_markup(cells, chosen, styled=False))
+
+
+@dp.callback_query(F.data == "noop")
+async def on_noop(call: CallbackQuery):
+    await call.answer()
+
+
 async def safe_edit(msg, text: str, **kw) -> bool:
     """Правит сообщение бота, не падая, если оно удалено или текст не изменился."""
     try:
@@ -816,6 +880,7 @@ async def on_pick(call: CallbackQuery):
         return
 
     prize = game["cells"][idx]
+    cells = game["cells"]
     del games[game_id]  # одна попытка, повторно подарок не уйдёт
     await call.answer()
     msg = call.message
@@ -823,10 +888,11 @@ async def on_pick(call: CallbackQuery):
         return
 
     if prize is None:
-        await safe_edit(
+        await edit_reveal(
             msg,
             f"<b>Пусто</b>\n\n"
             f"<blockquote>{mention(call.from_user)} открыл пустую ячейку</blockquote>",
+            cells, idx,
         )
         return
 
@@ -840,11 +906,11 @@ async def on_pick(call: CallbackQuery):
         f"<blockquote>{mention(call.from_user)} выбил: <b><u>{html.escape(prize)}</u></b></blockquote>\n\n"
     )
     if ok:
-        await safe_edit(msg, head + "🎁 <i>Приз отправлен автоматически</i>")
+        await edit_reveal(msg, head + "🎁 <i>Приз отправлен автоматически</i>", cells, idx)
         await notify_admins(call, prize, game["combo"], f"Выдано автоматически: {info}", done=True)
     else:
         # автовыдача не сработала: вручную, как раньше
-        await safe_edit(msg, head + f"🔔 {PRIZE_GIVER}, <i>выдай приз!</i> 🎁")
+        await edit_reveal(msg, head + f"🔔 {PRIZE_GIVER}, <i>выдай приз!</i> 🎁", cells, idx)
         await notify_admins(call, prize, game["combo"], f"Автовыдача не сработала: {info}", done=False)
 
 
@@ -883,6 +949,7 @@ def main_kb():
         callback_data="adm:auto",
     )
     kb.button(text="Статистика круток", callback_data="adm:stats")
+    kb.button(text="Расход звёзд", callback_data="adm:spent")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -1582,6 +1649,110 @@ async def finish_login(message: Message, state: FSMContext, client: TelegramClie
         "в Environment как SESSION_STRING. Потом удали это сообщение.</i></blockquote>"
     )
     await message.answer(f"<code>{session}</code>")
+
+
+# ================== РАСХОД ЗВЁЗД НА ПОДАРКИ ==================
+def record_spent(emoji: str | None, stars: int, user, prize: str):
+    """Записывает автоматически отправленный подарок: сколько звёзд потрачено и кому."""
+    day = now_local().strftime("%Y-%m-%d")
+    d = spent["days"].setdefault(day, {"n": 0, "stars": 0})
+    d["n"] += 1
+    d["stars"] += stars
+    t = spent["total"]
+    t["n"] += 1
+    t["stars"] += stars
+    by = t["by"].setdefault(emoji or "?", [0, 0])
+    by[0] += 1
+    by[1] += stars
+    spent["log"].append({
+        "t": int(time.time()), "u": user.id, "f": (user.full_name or "")[:25],
+        "n": user.username or "", "p": prize[:40], "e": emoji or "", "s": stars,
+    })
+    del spent["log"][:-200]
+    for old_day in sorted(spent["days"])[:-400]:
+        spent["days"].pop(old_day, None)
+    mark_dirty(urgent=True)
+
+
+def spent_sum(days: int) -> tuple[int, int]:
+    cutoff = (now_local() - timedelta(days=days - 1)).strftime("%Y-%m-%d")
+    n = stars = 0
+    for day, v in spent["days"].items():
+        if day >= cutoff:
+            n += v["n"]
+            stars += v["stars"]
+    return n, stars
+
+
+def spent_text() -> str:
+    now = now_local()
+    empty = {"n": 0, "stars": 0}
+    today = spent["days"].get(now.strftime("%Y-%m-%d"), empty)
+    yest = spent["days"].get((now - timedelta(days=1)).strftime("%Y-%m-%d"), empty)
+    rows = [
+        ("Сегодня", today["n"], today["stars"]),
+        ("Вчера", yest["n"], yest["stars"]),
+        ("7 дней", *spent_sum(7)),
+        ("30 дней", *spent_sum(30)),
+        ("Всё время", spent["total"]["n"], spent["total"]["stars"]),
+    ]
+    summary = "\n".join(f"{name}: <b>{stars}</b> ⭐ ({n} шт.)" for name, n, stars in rows)
+    text = f"<b>Расход звёзд на подарки</b>\n\n<blockquote>{summary}</blockquote>"
+
+    days = sorted(spent["days"], reverse=True)[:7]
+    if days:
+        by_day = "\n".join(
+            f"{d[8:10]}.{d[5:7]}: <b>{spent['days'][d]['stars']}</b> ⭐ ({spent['days'][d]['n']} шт.)"
+            for d in days
+        )
+        text += f"\n\n<b>По дням:</b>\n<blockquote>{by_day}</blockquote>"
+    by = sorted(spent["total"]["by"].items(), key=lambda kv: -kv[1][1])[:8]
+    if by:
+        by_gift = "\n".join(f"{html.escape(e)} × {n}: <b>{st}</b> ⭐" for e, (n, st) in by)
+        text += f"\n\n<b>По подаркам (всё время):</b>\n<blockquote>{by_gift}</blockquote>"
+    text += "\n\n<i>Считаются только подарки, отправленные автоматически.</i>"
+    return text
+
+
+def spent_log_text() -> str:
+    items = spent["log"][-10:][::-1]
+    if not items:
+        return "<b>Последние выдачи</b>\n\n<i>Пока ничего не выдавалось.</i>"
+    tz = now_local().tzinfo
+    rows = []
+    for e in items:
+        when = datetime.fromtimestamp(e["t"], tz).strftime("%d.%m %H:%M")
+        who = html.escape(e.get("f") or "?") + (f" (@{html.escape(e['n'])})" if e.get("n") else "")
+        rows.append(f"{when} — {who}: {html.escape(e.get('p', ''))}, <b>{e['s']}</b> ⭐")
+    return "<b>Последние выдачи</b>\n\n<blockquote>" + "\n".join(rows) + "</blockquote>"
+
+
+def spent_kb(log_view: bool = False):
+    kb = InlineKeyboardBuilder()
+    if log_view:
+        kb.button(text="Сводка", callback_data="adm:spent")
+    else:
+        kb.button(text="Последние выдачи", callback_data="adm:spentlog")
+    kb.button(text="Назад", callback_data="adm:menu")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+@dp.message(Command("stars"), PRIV, ADM)
+async def cmd_stars(message: Message):
+    await message.answer(spent_text(), reply_markup=spent_kb())
+
+
+@dp.callback_query(F.data == "adm:spent", ADM)
+async def adm_spent(call: CallbackQuery):
+    await safe_edit(call.message, spent_text(), reply_markup=spent_kb())
+    await call.answer()
+
+
+@dp.callback_query(F.data == "adm:spentlog", ADM)
+async def adm_spentlog(call: CallbackQuery):
+    await safe_edit(call.message, spent_log_text(), reply_markup=spent_kb(True))
+    await call.answer()
 
 
 # ================== ЗАПУСК, ОБСЛУЖИВАНИЕ, ОШИБКИ ==================
