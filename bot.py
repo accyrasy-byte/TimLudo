@@ -157,6 +157,11 @@ bonus: dict = {
     "win_video": "", "lose_video": "",
 }
 streaks: dict[str, int] = {}  # id игрока -> крутки подряд без комбинации
+# правила призов: название -> {"chance": % попадания в раунд, "daily": лимит в день, "total": лимит всего} (0 = без лимита)
+prize_rules: dict[str, dict] = {}
+prize_wins: dict = {"days": {}, "total": {}}  # сколько раз выбит каждый приз
+prize_unlock: dict[str, int] = {}  # приз -> при каком общем числе круток он вернётся в ячейки
+meta: dict = {"spins": 0}          # сколько всего круток сделали игроки
 store_state = {"dirty": False, "urgent": False, "last": 0.0}
 data_msg = {"id": None}
 
@@ -165,7 +170,8 @@ def snapshot() -> dict:
     return {
         "settings": settings, "auto": auto_state["on"], "stats": stats,
         "totals": totals, "stats_cfg": stats_cfg, "pinned": pinned, "spent": spent,
-        "bonus": bonus, "streaks": streaks,
+        "bonus": bonus, "streaks": streaks, "prize_rules": prize_rules, "prize_wins": prize_wins,
+        "prize_unlock": prize_unlock, "meta": meta,
     }
 
 
@@ -250,6 +256,44 @@ def apply_data(data: dict):
             bonus["lose_video"] = str(bn.get("lose_video") or "")
         except Exception as e:
             log.warning("не удалось прочитать настройки бонуса: %s", e)
+    pr = data.get("prize_rules")
+    if isinstance(pr, dict):
+        prize_rules.clear()
+        for name, r in pr.items():
+            try:
+                prize_rules[str(name)] = {
+                    "chance": max(0, min(100, int(r.get("chance", 100)))),
+                    "daily": max(0, int(r.get("daily", 0))),
+                    "total": max(0, int(r.get("total", 0))),
+                    "cooldown": max(0, int(r.get("cooldown", 0))),
+                }
+            except Exception:
+                pass
+    pw = data.get("prize_wins")
+    if isinstance(pw, dict):
+        try:
+            prize_wins["days"] = {
+                str(d): {str(n): int(c) for n, c in v.items()} for d, v in (pw.get("days") or {}).items()
+            }
+            prize_wins["total"] = {str(n): int(c) for n, c in (pw.get("total") or {}).items()}
+        except Exception as e:
+            log.warning("не удалось прочитать счётчики призов: %s", e)
+    mt = data.get("meta")
+    try:
+        if isinstance(mt, dict):
+            meta["spins"] = max(0, int(mt.get("spins", 0)))
+        elif totals:  # старые данные: общее число круток берём из счётчиков игроков
+            meta["spins"] = sum(int(r.get("n", 0)) for r in totals.values())
+    except Exception:
+        pass
+    pu = data.get("prize_unlock")
+    if isinstance(pu, dict):
+        prize_unlock.clear()
+        for k, v in pu.items():
+            try:
+                prize_unlock[str(k)] = int(v)
+            except Exception:
+                pass
     sk = data.get("streaks")
     if isinstance(sk, dict):
         streaks.clear()
@@ -304,7 +348,7 @@ def make_cells(mode: str) -> list:
     cfg = settings[mode]
     cells = []
     for name, count in cfg["prizes"]:
-        cells += [name] * count
+        cells += [name] * prize_slots(name, count)
     cells += [None] * (cfg["cells"] - len(cells))  # None = пустая ячейка
     random.shuffle(cells)
     return cells
@@ -681,6 +725,7 @@ def record_spin(user):
     day = now_local().strftime("%Y-%m-%d")
     _bump(stats.setdefault(day, {}), user)
     _bump(totals, user)  # общий счётчик за всё время
+    meta["spins"] += 1   # общее число круток (для «отбивки» призов)
     for old_day in sorted(stats)[:-31]:  # по дням храним 31 день
         stats.pop(old_day, None)
     mark_dirty()
@@ -954,6 +999,7 @@ async def on_pick(call: CallbackQuery):
         )
         return
 
+    record_prize_win(prize)
     try:
         ok, info = await auto_gift(call.from_user, prize, msg.chat.id)
     except Exception as e:  # что бы ни случилось, игрок не должен остаться без приза
@@ -983,6 +1029,7 @@ class Edit(StatesGroup):
     prizes_all = State()
     bonus_prize = State()
     bonus_video = State()
+    cooldown = State()
 
 
 def main_text() -> str:
@@ -1011,6 +1058,7 @@ def main_kb():
     kb.button(text="Статистика круток", callback_data="adm:stats")
     kb.button(text="Расход звёзд", callback_data="adm:spent")
     kb.button(text="Бонус за серию круток", callback_data="adm:bonus")
+    kb.button(text="Лимиты и шанс призов", callback_data="adm:lim")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -2102,6 +2150,7 @@ async def send_bonus(message: Message, user, won: bool):
         await send_bonus_video(message, False, bonus_lose_text(user))
         return
     prize = bonus["prize"]
+    record_prize_win(prize)
     manual = f"🔔 {PRIZE_GIVER}, <i>выдай приз!</i> 🎁"
     sent = await send_bonus_video(message, True, bonus_win_text(user, "⏳ <i>Отправляю подарок…</i>" if bonus["auto"] else manual))
     ok, info = False, "автовыдача для бонуса выключена, нужно выдать вручную"
@@ -2133,6 +2182,222 @@ async def bonus_progress(message: Message, user):
         await send_bonus(message, user, won)
     except Exception:
         log.exception("ошибка бонуса за серию")
+
+
+# ================== ЛИМИТЫ, ШАНС И «ОТБИВКА» ПРИЗОВ ==================
+def prize_names() -> list[str]:
+    """Все призы, которые есть в настройках комбинаций или имеют правила."""
+    names = {n for cfg in settings.values() for n, _ in cfg["prizes"]} | set(prize_rules)
+    return sorted(names)
+
+
+def wins_today(name: str) -> int:
+    return prize_wins["days"].get(now_local().strftime("%Y-%m-%d"), {}).get(name, 0)
+
+
+def open_slots(name: str) -> int:
+    """Сколько таких призов лежит сейчас в ещё не сыгранных раундах."""
+    return sum(1 for g in games.values() for c in g["cells"] if c == name)
+
+
+def rule_of(name: str) -> dict:
+    r = prize_rules.get(name) or {}
+    return {
+        "chance": r.get("chance", 100), "daily": r.get("daily", 0),
+        "total": r.get("total", 0), "cooldown": r.get("cooldown", 0),
+    }
+
+
+def lock_left(name: str) -> int:
+    """Сколько круток осталось до возвращения приза после выигрыша (0 = приз доступен)."""
+    if rule_of(name)["cooldown"] <= 0:
+        return 0
+    return max(0, prize_unlock.get(name, 0) - meta["spins"])
+
+
+def prize_slots(name: str, count: int) -> int:
+    """Сколько ячеек с этим призом попадёт в новый раунд с учётом отбивки, шанса и лимитов."""
+    if name not in prize_rules:
+        return count
+    rule = rule_of(name)
+    if rule["cooldown"] > 0 and (lock_left(name) > 0 or open_slots(name) > 0):
+        return 0  # приз выбили и он ещё «отбивается» (или уже лежит в ожидающем раунде)
+    if rule["chance"] <= 0:
+        return 0
+    if rule["chance"] < 100 and random.random() * 100 >= rule["chance"]:
+        return 0
+    open_n = open_slots(name)
+    if rule["daily"] > 0:
+        count = min(count, max(0, rule["daily"] - wins_today(name) - open_n))
+    if rule["total"] > 0:
+        count = min(count, max(0, rule["total"] - prize_wins["total"].get(name, 0) - open_n))
+    return count
+
+
+def record_prize_win(name: str):
+    day = now_local().strftime("%Y-%m-%d")
+    d = prize_wins["days"].setdefault(day, {})
+    d[name] = d.get(name, 0) + 1
+    prize_wins["total"][name] = prize_wins["total"].get(name, 0) + 1
+    for old in sorted(prize_wins["days"])[:-60]:
+        prize_wins["days"].pop(old, None)
+    cooldown = rule_of(name)["cooldown"]
+    if cooldown > 0:  # приз выбит: вернётся в ячейки, когда игроки прокрутят ещё cooldown раз
+        prize_unlock[name] = meta["spins"] + cooldown
+    mark_dirty(urgent=True)
+
+
+def rule_line(name: str) -> str:
+    r = rule_of(name)
+    parts = [f"шанс {r['chance']}%"]
+    parts.append(f"в день {r['daily']}" if r["daily"] else "в день без лимита")
+    parts.append(f"всего {r['total']}" if r["total"] else "всего без лимита")
+    parts.append(f"отбивка {r['cooldown']} круток" if r["cooldown"] else "без отбивки")
+    return ", ".join(parts)
+
+
+def status_line(name: str) -> str:
+    left = lock_left(name)
+    if left > 0:
+        return f"закрыт, вернётся через {left} круток"
+    return "доступен"
+
+
+def lim_text() -> str:
+    names = prize_names()
+    if not names:
+        return "<b>Лимиты призов</b>\n\n<i>Призов пока нет.</i>"
+    rows = "\n".join(
+        f"{html.escape(n)}: {rule_line(n)}; {status_line(n)}; выбито сегодня {wins_today(n)}"
+        for n in names
+    )
+    return (
+        "<b>Лимиты, шанс и отбивка призов</b>\n\n"
+        f"<blockquote>{rows}</blockquote>\n\n"
+        f"<i>Всего круток в чате: {meta['spins']}.\n"
+        "Отбивка: после выигрыша приз пропадает из ячеек, пока игроки суммарно не прокрутят "
+        "заданное число раз. Шанс: вероятность, что приз попадёт в новый раунд. "
+        "Лимит: сколько раз приз может быть выбит. Открытые ячейки всегда показывают, "
+        "что реально лежало в раунде.</i>"
+    )
+
+
+def lim_kb():
+    kb = InlineKeyboardBuilder()
+    for i, n in enumerate(prize_names()):
+        kb.button(text=n[:40], callback_data=f"adm:lim:p:{i}")
+    kb.button(text="Назад", callback_data="adm:menu")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def prize_text(name: str) -> str:
+    return (
+        f"<b>{html.escape(name)}</b>\n\n"
+        f"<blockquote>{rule_line(name)}\n"
+        f"<b>Сейчас:</b> {status_line(name)}\n"
+        f"Всего круток в чате: {meta['spins']}\n"
+        f"Выбито сегодня: {wins_today(name)}, всего: {prize_wins['total'].get(name, 0)}\n"
+        f"Лежит в открытых раундах: {open_slots(name)}</blockquote>\n\n"
+        "<i>Шанс 0% убирает приз из всех новых раундов. Отбивка: после выигрыша приз вернётся, "
+        "когда прокрутят столько раз.</i>"
+    )
+
+
+def prize_kb(i: int, name: str):
+    r = rule_of(name)
+    kb = InlineKeyboardBuilder()
+    for n in (100, 50, 25, 10, 5, 0):
+        kb.button(text=f"{'• ' if r['chance'] == n else ''}шанс {n}%", callback_data=f"adm:lim:c:{i}:{n}")
+    for n in (0, 1, 2, 3, 5):
+        label = "день: нет" if n == 0 else f"день: {n}"
+        kb.button(text=f"{'• ' if r['daily'] == n else ''}{label}", callback_data=f"adm:lim:d:{i}:{n}")
+    for n in (0, 1, 3, 5, 10):
+        label = "всего: нет" if n == 0 else f"всего: {n}"
+        kb.button(text=f"{'• ' if r['total'] == n else ''}{label}", callback_data=f"adm:lim:t:{i}:{n}")
+    for n in (0, 300, 500, 650, 1000, 1500):
+        label = "отбивка: нет" if n == 0 else f"отбивка {n}"
+        kb.button(text=f"{'• ' if r['cooldown'] == n else ''}{label}", callback_data=f"adm:lim:k:{i}:{n}")
+    kb.button(text="Своё число отбивки", callback_data=f"adm:lim:kc:{i}")
+    kb.button(text="Вернуть приз сейчас", callback_data=f"adm:lim:u:{i}")
+    kb.button(text="Сбросить правила", callback_data=f"adm:lim:r:{i}")
+    kb.button(text="Назад", callback_data="adm:lim")
+    kb.adjust(3, 3, 3, 2, 3, 2, 3, 3, 1, 1, 1, 1)
+    return kb.as_markup()
+
+
+@dp.callback_query(F.data == "adm:lim", ADM)
+async def adm_lim(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await safe_edit(call.message, lim_text(), reply_markup=lim_kb())
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("adm:lim:"), ADM)
+async def adm_lim_prize(call: CallbackQuery, state: FSMContext):
+    parts = call.data.split(":")  # adm:lim:<действие>:<номер приза>[:<значение>]
+    names = prize_names()
+    try:
+        action, i = parts[2], int(parts[3])
+        name = names[i]
+    except (IndexError, ValueError):
+        await call.answer("Список изменился, открой заново", show_alert=True)
+        return
+    if action in ("c", "d", "t", "k") and len(parts) > 4 and parts[4].isdigit():
+        r = dict(rule_of(name))
+        field = {"c": "chance", "d": "daily", "t": "total", "k": "cooldown"}[action]
+        cap = {"c": 100, "d": 1000, "t": 1000, "k": 100000}[action]
+        r[field] = max(0, min(cap, int(parts[4])))
+        prize_rules[name] = r
+        mark_dirty(urgent=True)
+    elif action == "u":  # вернуть приз в ячейки сразу, не дожидаясь отбивки
+        prize_unlock.pop(name, None)
+        mark_dirty(urgent=True)
+    elif action == "r":
+        prize_rules.pop(name, None)
+        prize_unlock.pop(name, None)
+        mark_dirty(urgent=True)
+    elif action == "kc":
+        await state.update_data(lim_name=name)
+        await state.set_state(Edit.cooldown)
+        await safe_edit(
+            call.message,
+            f"<b>Отбивка для {html.escape(name)}</b>\n\n<blockquote><i>Отправь число: сколько раз игроки "
+            f"суммарно должны прокрутить после выигрыша, чтобы приз вернулся (0 = без отбивки).</i></blockquote>",
+            reply_markup=lim_cancel_kb(i),
+        )
+        await call.answer()
+        return
+    await safe_edit(call.message, prize_text(name), reply_markup=prize_kb(i, name))
+    await call.answer("Сохранено" if action != "p" else None)
+
+
+def lim_cancel_kb(i: int):
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Отмена", callback_data=f"adm:lim:p:{i}")
+    return kb.as_markup()
+
+
+@dp.message(Edit.cooldown, PRIV, ADM, F.text, ~F.text.startswith("/"))
+async def lim_cooldown_input(message: Message, state: FSMContext):
+    name = (await state.get_data()).get("lim_name")
+    try:
+        n = int((message.text or "").strip())
+        assert 0 <= n <= 100000
+    except Exception:
+        await message.answer("<b>Нужно целое число от 0 до 100000</b>")
+        return
+    await state.clear()
+    if name is None:
+        await message.answer("<b>Данные устарели</b>, открой приз заново.")
+        return
+    r = dict(rule_of(name))
+    r["cooldown"] = n
+    prize_rules[name] = r
+    mark_dirty(urgent=True)
+    names = prize_names()
+    i = names.index(name) if name in names else 0
+    await message.answer(prize_text(name), reply_markup=prize_kb(i, name))
 
 
 # ================== ЗАПУСК, ОБСЛУЖИВАНИЕ, ОШИБКИ ==================
