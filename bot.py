@@ -136,9 +136,9 @@ ADM = F.from_user.id.in_(ADMIN_IDS)
 # ---------- настройки (меняются в админ-панели) ----------
 settings = {
     "jackpot": {"cells": 25, "prizes": [["🧸 Мишка", 25]]},
-    "lemon": {"cells": 3, "prizes": [["🧸 Мишка", 1]]},
-    "grapes": {"cells": 3, "prizes": [["🧸 Мишка", 1]]},
-    "bar": {"cells": 3, "prizes": [["🧸 Мишка", 1]]},
+    "lemon": {"cells": 4, "prizes": [["🧸 Мишка", 1], ["🌹 Роза", 1]]},
+    "grapes": {"cells": 4, "prizes": [["🧸 Мишка", 1], ["🌹 Роза", 1]]},
+    "bar": {"cells": 4, "prizes": [["🧸 Мишка", 1], ["🌹 Роза", 1]]},
 }
 
 
@@ -261,12 +261,16 @@ def apply_data(data: dict):
         prize_rules.clear()
         for name, r in pr.items():
             try:
-                prize_rules[str(name)] = {
+                rule = {
                     "chance": max(0, min(100, int(r.get("chance", 100)))),
                     "daily": max(0, int(r.get("daily", 0))),
                     "total": max(0, int(r.get("total", 0))),
                     "cooldown": max(0, int(r.get("cooldown", 0))),
                 }
+                for key in ("chance_jp", "chance_fr"):  # отдельный шанс для 777 / для остальных комбинаций
+                    if r.get(key) is not None:
+                        rule[key] = max(0, min(100, int(r[key])))
+                prize_rules[str(name)] = rule
             except Exception:
                 pass
     pw = data.get("prize_wins")
@@ -348,7 +352,7 @@ def make_cells(mode: str) -> list:
     cfg = settings[mode]
     cells = []
     for name, count in cfg["prizes"]:
-        cells += [name] * prize_slots(name, count)
+        cells += [name] * prize_slots(name, count, mode)
     cells += [None] * (cfg["cells"] - len(cells))  # None = пустая ячейка
     random.shuffle(cells)
     return cells
@@ -1066,7 +1070,8 @@ def main_kb():
 def mode_text(mode: str) -> str:
     cfg = settings[mode]
     prizes = "\n".join(
-        f"{html.escape(n)} × {c}" for n, c in cfg["prizes"]
+        f"{html.escape(n)} × {c}" + (f" (шанс {chance_for(n, mode)}%)" if n in prize_rules and chance_for(n, mode) < 100 else "")
+        for n, c in cfg["prizes"]
     ) or "<i>нет призов</i>"
     empty = cfg["cells"] - total_prizes(mode)
     return (
@@ -2205,7 +2210,20 @@ def rule_of(name: str) -> dict:
     return {
         "chance": r.get("chance", 100), "daily": r.get("daily", 0),
         "total": r.get("total", 0), "cooldown": r.get("cooldown", 0),
+        "chance_jp": r.get("chance_jp"), "chance_fr": r.get("chance_fr"),  # None = как общий шанс
     }
+
+
+def store_rule(name: str, r: dict):
+    """Сохраняет правило приза, не храня пустые (None) значения."""
+    prize_rules[name] = {k: v for k, v in r.items() if v is not None}
+
+
+def chance_for(name: str, mode: str) -> int:
+    """Шанс приза для комбинации: у 777 свой, у остальных (лимоны, виноград, BAR) свой."""
+    r = rule_of(name)
+    own = r["chance_jp"] if mode == "jackpot" else r["chance_fr"]
+    return r["chance"] if own is None else own
 
 
 def lock_left(name: str) -> int:
@@ -2215,16 +2233,17 @@ def lock_left(name: str) -> int:
     return max(0, prize_unlock.get(name, 0) - meta["spins"])
 
 
-def prize_slots(name: str, count: int) -> int:
+def prize_slots(name: str, count: int, mode: str = "jackpot") -> int:
     """Сколько ячеек с этим призом попадёт в новый раунд с учётом отбивки, шанса и лимитов."""
     if name not in prize_rules:
         return count
     rule = rule_of(name)
     if rule["cooldown"] > 0 and (lock_left(name) > 0 or open_slots(name) > 0):
         return 0  # приз выбили и он ещё «отбивается» (или уже лежит в ожидающем раунде)
-    if rule["chance"] <= 0:
+    chance = chance_for(name, mode)
+    if chance <= 0:
         return 0
-    if rule["chance"] < 100 and random.random() * 100 >= rule["chance"]:
+    if chance < 100 and random.random() * 100 >= chance:
         return 0
     open_n = open_slots(name)
     if rule["daily"] > 0:
@@ -2249,7 +2268,10 @@ def record_prize_win(name: str):
 
 def rule_line(name: str) -> str:
     r = rule_of(name)
-    parts = [f"шанс {r['chance']}%"]
+    if r["chance_jp"] is None and r["chance_fr"] is None:
+        parts = [f"шанс {r['chance']}%"]
+    else:
+        parts = [f"шанс: в 777 — {chance_for(name, 'jackpot')}%, в фруктах — {chance_for(name, 'lemon')}%"]
     parts.append(f"в день {r['daily']}" if r["daily"] else "в день без лимита")
     parts.append(f"всего {r['total']}" if r["total"] else "всего без лимита")
     parts.append(f"отбивка {r['cooldown']} круток" if r["cooldown"] else "без отбивки")
@@ -2299,8 +2321,9 @@ def prize_text(name: str) -> str:
         f"Всего круток в чате: {meta['spins']}\n"
         f"Выбито сегодня: {wins_today(name)}, всего: {prize_wins['total'].get(name, 0)}\n"
         f"Лежит в открытых раундах: {open_slots(name)}</blockquote>\n\n"
-        "<i>Шанс 0% убирает приз из всех новых раундов. Отбивка: после выигрыша приз вернётся, "
-        "когда прокрутят столько раз.</i>"
+        "<i>«Всем» ставит один шанс везде. «777» и «фрукты» (лимон, виноград, BAR) задают шанс отдельно: "
+        "например, 50% только в 777. Шанс 0% убирает приз из новых раундов этой группы. "
+        "Отбивка: после выигрыша приз вернётся, когда прокрутят столько раз.</i>"
     )
 
 
@@ -2308,7 +2331,11 @@ def prize_kb(i: int, name: str):
     r = rule_of(name)
     kb = InlineKeyboardBuilder()
     for n in (100, 50, 25, 10, 5, 0):
-        kb.button(text=f"{'• ' if r['chance'] == n else ''}шанс {n}%", callback_data=f"adm:lim:c:{i}:{n}")
+        kb.button(text=f"{'• ' if r['chance'] == n and r['chance_jp'] is None and r['chance_fr'] is None else ''}всем {n}%", callback_data=f"adm:lim:c:{i}:{n}")
+    for key, act, label in (("chance_jp", "cj", "777"), ("chance_fr", "cf", "фрукты")):
+        for n in (100, 50, 25, 10, 5, 0):
+            kb.button(text=f"{'• ' if r[key] == n else ''}{label} {n}%", callback_data=f"adm:lim:{act}:{i}:{n}")
+        kb.button(text=f"{'• ' if r[key] is None else ''}{label}: как «всем»", callback_data=f"adm:lim:{act}:{i}:x")
     for n in (0, 1, 2, 3, 5):
         label = "день: нет" if n == 0 else f"день: {n}"
         kb.button(text=f"{'• ' if r['daily'] == n else ''}{label}", callback_data=f"adm:lim:d:{i}:{n}")
@@ -2322,7 +2349,7 @@ def prize_kb(i: int, name: str):
     kb.button(text="Вернуть приз сейчас", callback_data=f"adm:lim:u:{i}")
     kb.button(text="Сбросить правила", callback_data=f"adm:lim:r:{i}")
     kb.button(text="Назад", callback_data="adm:lim")
-    kb.adjust(3, 3, 3, 2, 3, 2, 3, 3, 1, 1, 1, 1)
+    kb.adjust(3, 3, 3, 3, 1, 3, 3, 1, 3, 2, 3, 2, 3, 3, 1, 1, 1, 1)
     return kb.as_markup()
 
 
@@ -2343,12 +2370,17 @@ async def adm_lim_prize(call: CallbackQuery, state: FSMContext):
     except (IndexError, ValueError):
         await call.answer("Список изменился, открой заново", show_alert=True)
         return
-    if action in ("c", "d", "t", "k") and len(parts) > 4 and parts[4].isdigit():
+    if action in ("c", "cj", "cf", "d", "t", "k") and len(parts) > 4 and (parts[4].isdigit() or parts[4] == "x"):
         r = dict(rule_of(name))
-        field = {"c": "chance", "d": "daily", "t": "total", "k": "cooldown"}[action]
-        cap = {"c": 100, "d": 1000, "t": 1000, "k": 100000}[action]
-        r[field] = max(0, min(cap, int(parts[4])))
-        prize_rules[name] = r
+        field = {"c": "chance", "cj": "chance_jp", "cf": "chance_fr", "d": "daily", "t": "total", "k": "cooldown"}[action]
+        cap = {"c": 100, "cj": 100, "cf": 100, "d": 1000, "t": 1000, "k": 100000}[action]
+        if parts[4] == "x":  # "как всем": убираем отдельный шанс
+            r[field] = None
+        else:
+            r[field] = max(0, min(cap, int(parts[4])))
+        if action == "c":  # «всем»: один шанс везде, отдельные шансы убираем
+            r["chance_jp"] = r["chance_fr"] = None
+        store_rule(name, r)
         mark_dirty(urgent=True)
     elif action == "u":  # вернуть приз в ячейки сразу, не дожидаясь отбивки
         prize_unlock.pop(name, None)
@@ -2393,7 +2425,7 @@ async def lim_cooldown_input(message: Message, state: FSMContext):
         return
     r = dict(rule_of(name))
     r["cooldown"] = n
-    prize_rules[name] = r
+    store_rule(name, r)
     mark_dirty(urgent=True)
     names = prize_names()
     i = names.index(name) if name in names else 0
