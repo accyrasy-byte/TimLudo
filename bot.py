@@ -164,7 +164,7 @@ remind: dict = {"on": True, "minutes": 15, "text": REMIND_TEXT}  # напоми�
 prize_rules: dict[str, dict] = {}
 prize_wins: dict = {"days": {}, "total": {}}  # сколько раз выбит каждый приз
 prize_unlock: dict[str, int] = {}
-note_cfg: dict[str, dict] = {m: {"on": True, "count": 1, "text": ""} for m in ("jackpot", "lemon", "grapes", "bar")}  # комбинация -> надпись рядом  # приз -> при каком общем числе круток он вернётся в ячейки
+note_set: dict = {"text": "", "pos": "random", "count": 1, "chance": 100, "modes": ["jackpot", "lemon", "grapes", "bar"]}  # надпись рядом с пустой ячейкой  # приз -> при каком общем числе круток он вернётся в ячейки
 meta: dict = {"spins": 0}          # сколько всего круток сделали игроки
 store_state = {"dirty": False, "urgent": False, "last": 0.0, "safe": False, "keep": 0.0, "retry": 0.0}
 data_msg = {"id": None}
@@ -176,7 +176,7 @@ def snapshot() -> dict:
         "totals": totals, "stats_cfg": stats_cfg, "pinned": pinned, "spent": spent,
         "bonus": bonus, "streaks": streaks, "prize_rules": prize_rules, "prize_wins": prize_wins,
         "prize_unlock": prize_unlock, "meta": meta, "click_rules": click_rules, "remind": remind,
-        "note_cfg": note_cfg,
+        "note_set": note_set,
     }
 
 
@@ -291,17 +291,20 @@ def apply_data(data: dict):
             meta["spins"] = sum(int(r.get("n", 0)) for r in totals.values())
     except Exception:
         pass
-    nc = data.get("note_cfg")
-    if isinstance(nc, dict):
-        for mode, d in nc.items():
-            if mode in note_cfg and isinstance(d, dict):
-                try:
-                    note_cfg[mode]["on"] = bool(d.get("on", True))
-                    note_cfg[mode]["text"] = str(d.get("text") or "")[:40]
-                    if 1 <= int(d.get("count", 1)) <= MAX_CELLS:
-                        note_cfg[mode]["count"] = int(d["count"])
-                except Exception:
-                    pass
+    ns = data.get("note_set")
+    if isinstance(ns, dict):
+        try:
+            note_set["text"] = str(ns.get("text") or "")[:40]
+            if ns.get("pos") in ("left", "right", "random"):
+                note_set["pos"] = ns["pos"]
+            if 1 <= int(ns.get("count", 1)) <= MAX_CELLS:
+                note_set["count"] = int(ns["count"])
+            if 0 <= int(ns.get("chance", 100)) <= 100:
+                note_set["chance"] = int(ns["chance"])
+            if isinstance(ns.get("modes"), list):
+                note_set["modes"] = [m for m in ns["modes"] if m in settings]
+        except Exception as e:
+            log.warning("не удалось прочитать настройки надписи: %s", e)
     pu = data.get("prize_unlock")
     if isinstance(pu, dict):
         prize_unlock.clear()
@@ -1030,10 +1033,9 @@ async def on_slot(message: Message):
 
     game_id = uuid.uuid4().hex[:8]
     cells = make_cells(mode)
-    notes = [note_cfg[mode]["text"]] if note_cfg[mode]["on"] and note_cfg[mode]["text"] else []
     games[game_id] = {
         "owner": user.id, "cells": cells, "combo": combo_name, "t": time.time(),
-        "notes": notes, "ncount": note_cfg[mode]["count"],
+        "note": dict(note_set) if mode in note_set["modes"] else None,
     }
 
     kb = InlineKeyboardBuilder()
@@ -1132,13 +1134,18 @@ async def on_pick(call: CallbackQuery):
             cells[random.choice(free)] = prize
         prize = None  # дальше идёт обычный путь «Пусто», приз никому не выдаётся
 
-    if prize is None and game.get("notes"):
-        free_nb = sorted(
-            (j for j in range(len(cells)) if j != idx and cells[j] is None),
-            key=lambda j: (abs(j - idx), random.random()),
-        )
-        for j in free_nb[: game.get("ncount", 1)]:
-            cells[j] = ("note", random.choice(game["notes"]))
+    note = game.get("note")
+    if prize is None and note and note["text"] and random.random() * 100 < note["chance"]:
+        empty = [j for j in range(len(cells)) if j != idx and cells[j] is None]
+        if note["pos"] == "left":
+            cand = sorted((j for j in empty if j < idx), reverse=True)
+        elif note["pos"] == "right":
+            cand = sorted(j for j in empty if j > idx)
+        else:
+            random.shuffle(empty)
+            cand = empty
+        for j in cand[: note["count"]]:
+            cells[j] = ("note", note["text"])
     if prize is None:
         await edit_reveal(
             msg,
@@ -1243,80 +1250,84 @@ def mode_kb(mode: str):
     return kb.as_markup()
 
 
-def note_mode_text(mode: str) -> str:
-    c = note_cfg[mode]
-    text = html.escape(c["text"]) if c["text"] else "<i>не задан</i>"
+def note_text() -> str:
+    pos = {"left": "слева", "right": "справа", "random": "случайно"}[note_set["pos"]]
+    modes = ", ".join(MODE_TITLES[m] for m in note_set["modes"]) or "нигде"
+    text = html.escape(note_set["text"]) if note_set["text"] else "<i>не задан</i>"
     return (
-        f"<b>Надписи рядом: {MODE_TITLES[mode]}</b>\n\n<blockquote>"
-        f"<b>Статус:</b> {'включено' if c['on'] else 'выключено'}\n"
-        f"<b>Ячеек с надписью:</b> {c['count']}\n"
-        f"<b>Текст:</b> {text}</blockquote>\n\n"
-        "<i>Когда открыта пустая ячейка, надпись появляется в ближайших пустых ячейках.</i>"
+        "<b>Надпись рядом с пустой ячейкой</b>\n\n<blockquote>"
+        f"<b>Текст:</b> {text}\n"
+        f"<b>Где:</b> {pos}\n"
+        f"<b>Ячеек с текстом:</b> {note_set['count']}\n"
+        f"<b>Шанс появления:</b> {note_set['chance']}%\n"
+        f"<b>Комбинации:</b> {modes}</blockquote>\n\n"
+        "<i>Появляется, когда игрок открывает пустую ячейку. Текст не привязан к призу.</i>"
     )
 
 
-def note_mode_kb(mode: str):
-    c = note_cfg[mode]
+def note_kb():
     kb = InlineKeyboardBuilder()
-    kb.button(text="Выключить" if c["on"] else "Включить", callback_data=f"adm:nt:{mode}:on")
-    kb.button(text="Задать текст", callback_data=f"adm:nt:{mode}:t")
+    kb.button(text="Задать текст", callback_data="adm:nt:t")
+    for key, title in (("left", "Слева"), ("right", "Справа"), ("random", "Случайно")):
+        kb.button(text=("• " if note_set["pos"] == key else "") + title, callback_data=f"adm:nt:p:{key}")
     for n in (1, 2, 3, 5):
-        kb.button(text=f"{'• ' if c['count'] == n else ''}{n} шт.", callback_data=f"adm:nt:{mode}:n:{n}")
-    kb.button(text="Назад", callback_data="adm:ntm")
-    kb.adjust(2, 4, 1)
-    return kb.as_markup()
-
-
-NOTES_MENU_TEXT = "<b>Надписи рядом</b>\n\n<i>Выбери комбинацию, в которой нужна надпись в соседней ячейке.</i>"
-
-
-def notes_menu_kb():
-    kb = InlineKeyboardBuilder()
+        kb.button(text=("• " if note_set["count"] == n else "") + f"{n} шт.", callback_data=f"adm:nt:n:{n}")
+    for n in (100, 50, 25):
+        kb.button(text=("• " if note_set["chance"] == n else "") + f"шанс {n}%", callback_data=f"adm:nt:c:{n}")
     for mode, title in MODE_TITLES.items():
-        kb.button(text=title, callback_data=f"adm:nt:{mode}")
+        mark = "✅ " if mode in note_set["modes"] else "❌ "
+        kb.button(text=mark + title, callback_data=f"adm:nt:m:{mode}")
     kb.button(text="Назад", callback_data="adm:menu")
-    kb.adjust(1)
+    kb.adjust(1, 3, 4, 3, 4, 1)
     return kb.as_markup()
 
 
 @dp.message(Command("notes"), PRIV, ADM)
 async def cmd_notes(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer(NOTES_MENU_TEXT, reply_markup=notes_menu_kb())
+    await message.answer(note_text(), reply_markup=note_kb())
 
 
 @dp.callback_query(F.data == "adm:ntm", ADM)
 async def adm_ntm(call: CallbackQuery, state: FSMContext):
     await state.clear()
-    await safe_edit(call.message, NOTES_MENU_TEXT, reply_markup=notes_menu_kb())
+    await safe_edit(call.message, note_text(), reply_markup=note_kb())
     await call.answer()
 
 
 @dp.callback_query(F.data.startswith("adm:nt:"), ADM)
 async def adm_nt(call: CallbackQuery, state: FSMContext):
-    await state.clear()
     parts = call.data.split(":")
-    mode = valid_mode(parts[2])
-    if len(parts) > 3:
-        if parts[3] == "on":
-            note_cfg[mode]["on"] = not note_cfg[mode]["on"]
-        elif parts[3] == "t":
-            await state.update_data(nt_mode=mode)
-            await state.set_state(Edit.note)
-            kb = InlineKeyboardBuilder()
-            kb.button(text="Отмена", callback_data=f"adm:nt:{mode}")
-            await safe_edit(
-                call.message,
-                f"<b>Текст надписи: {MODE_TITLES[mode]}</b>\n\n<blockquote><i>Отправь текст, до 40 символов. "
-                "Отправь «-», чтобы убрать.</i></blockquote>",
-                reply_markup=kb.as_markup(),
-            )
-            await call.answer()
-            return
-        elif parts[3] == "n" and len(parts) > 4 and parts[4].isdigit() and 1 <= int(parts[4]) <= MAX_CELLS:
-            note_cfg[mode]["count"] = int(parts[4])
-        mark_dirty(urgent=True)
-    await safe_edit(call.message, note_mode_text(mode), reply_markup=note_mode_kb(mode))
+    action = parts[2] if len(parts) > 2 else ""
+    val = parts[3] if len(parts) > 3 else ""
+    if action == "t":
+        await state.set_state(Edit.note)
+        kb = InlineKeyboardBuilder()
+        kb.button(text="Отмена", callback_data="adm:ntm")
+        await safe_edit(
+            call.message,
+            "<b>Текст надписи</b>\n\n<blockquote><i>Отправь текст, до 40 символов. Отправь «-», чтобы убрать.</i></blockquote>",
+            reply_markup=kb.as_markup(),
+        )
+        await call.answer()
+        return
+    await state.clear()
+    if action == "p" and val in ("left", "right", "random"):
+        note_set["pos"] = val
+    elif action == "n" and val.isdigit() and 1 <= int(val) <= MAX_CELLS:
+        note_set["count"] = int(val)
+    elif action == "c" and val.isdigit() and 0 <= int(val) <= 100:
+        note_set["chance"] = int(val)
+    elif action == "m" and val in settings:
+        if val in note_set["modes"]:
+            note_set["modes"].remove(val)
+        else:
+            note_set["modes"].append(val)
+    else:
+        await call.answer()
+        return
+    mark_dirty(urgent=True)
+    await safe_edit(call.message, note_text(), reply_markup=note_kb())
     await call.answer()
 
 
@@ -2649,15 +2660,11 @@ async def lim_cooldown_input(message: Message, state: FSMContext):
 
 @dp.message(Edit.note, PRIV, ADM, F.text, ~F.text.startswith("/"))
 async def nt_text_input(message: Message, state: FSMContext):
-    mode = (await state.get_data()).get("nt_mode")
     text = (message.text or "").strip()[:40]
     await state.clear()
-    if mode not in note_cfg:
-        await message.answer("<b>Данные устарели</b>, открой /notes заново.")
-        return
-    note_cfg[mode]["text"] = "" if text == "-" else text
+    note_set["text"] = "" if text == "-" else text
     mark_dirty(urgent=True)
-    await message.answer(note_mode_text(mode), reply_markup=note_mode_kb(mode))
+    await message.answer(note_text(), reply_markup=note_kb())
 
 
 # ================== ШАНС ПРИЗА ПРИ НАЖАТИИ ЯЧЕЙКИ ==================
