@@ -163,7 +163,9 @@ click_rules: dict[str, dict[str, float]] = {}  # комбинация -> {при
 remind: dict = {"on": True, "minutes": 15, "text": REMIND_TEXT}  # напоминание, если никто не крутит
 prize_rules: dict[str, dict] = {}
 prize_wins: dict = {"days": {}, "total": {}}  # сколько раз выбит каждый приз
-prize_unlock: dict[str, int] = {}  # приз -> при каком общем числе круток он вернётся в ячейки
+prize_unlock: dict[str, int] = {}
+hidden_notes: dict[str, str] = {}  # приз -> надпись в соседней ячейке, когда приз скрыт
+note_cfg: dict[str, dict] = {m: {"on": True, "count": 1} for m in ("jackpot", "lemon", "grapes", "bar")}  # комбинация -> надписи вкл/сколько ячеек  # приз -> при каком общем числе круток он вернётся в ячейки
 meta: dict = {"spins": 0}          # сколько всего круток сделали игроки
 store_state = {"dirty": False, "urgent": False, "last": 0.0, "safe": False, "keep": 0.0, "retry": 0.0}
 data_msg = {"id": None}
@@ -175,6 +177,7 @@ def snapshot() -> dict:
         "totals": totals, "stats_cfg": stats_cfg, "pinned": pinned, "spent": spent,
         "bonus": bonus, "streaks": streaks, "prize_rules": prize_rules, "prize_wins": prize_wins,
         "prize_unlock": prize_unlock, "meta": meta, "click_rules": click_rules, "remind": remind,
+        "hidden_notes": hidden_notes, "note_cfg": note_cfg,
     }
 
 
@@ -289,6 +292,22 @@ def apply_data(data: dict):
             meta["spins"] = sum(int(r.get("n", 0)) for r in totals.values())
     except Exception:
         pass
+    hn = data.get("hidden_notes")
+    if isinstance(hn, dict):
+        hidden_notes.clear()
+        for k, v in hn.items():
+            if str(v).strip():
+                hidden_notes[str(k)] = str(v)[:40]
+    nc = data.get("note_cfg")
+    if isinstance(nc, dict):
+        for mode, d in nc.items():
+            if mode in note_cfg and isinstance(d, dict):
+                try:
+                    note_cfg[mode]["on"] = bool(d.get("on", True))
+                    if 1 <= int(d.get("count", 1)) <= MAX_CELLS:
+                        note_cfg[mode]["count"] = int(d["count"])
+                except Exception:
+                    pass
     pu = data.get("prize_unlock")
     if isinstance(pu, dict):
         prize_unlock.clear()
@@ -935,6 +954,8 @@ GAME_TTL = 6 * 3600  # через сколько секунд невостреб
 
 def cell_label(prize: str | None, chosen: bool = False) -> str:
     """Подпись открытой ячейки. Выбранная показывает приз, который выбили, остальные только эмодзи."""
+    if isinstance(prize, tuple):  # надпись рядом с открытой ячейкой
+        return prize[1][:20]
     if chosen:
         return "❌ Пусто" if prize is None else prize[:14]
     if prize is None:
@@ -1015,7 +1036,12 @@ async def on_slot(message: Message):
 
     game_id = uuid.uuid4().hex[:8]
     cells = make_cells(mode)
-    games[game_id] = {"owner": user.id, "cells": cells, "combo": combo_name, "t": time.time()}
+    mode_prizes = {p for p, _ in settings[mode]["prizes"]}
+    notes = [t for n, t in hidden_notes.items() if n in mode_prizes and n not in cells] if note_cfg[mode]["on"] else []
+    games[game_id] = {
+        "owner": user.id, "cells": cells, "combo": combo_name, "t": time.time(),
+        "notes": notes, "ncount": note_cfg[mode]["count"],
+    }
 
     kb = InlineKeyboardBuilder()
     for i in range(len(cells)):
@@ -1113,6 +1139,13 @@ async def on_pick(call: CallbackQuery):
             cells[random.choice(free)] = prize
         prize = None  # дальше идёт обычный путь «Пусто», приз никому не выдаётся
 
+    if prize is None and game.get("notes"):
+        free_nb = sorted(
+            (j for j in range(len(cells)) if j != idx and cells[j] is None),
+            key=lambda j: (abs(j - idx), j),
+        )
+        for j in free_nb[: game.get("ncount", 1)]:
+            cells[j] = ("note", random.choice(game["notes"]))
     if prize is None:
         await edit_reveal(
             msg,
@@ -1155,6 +1188,7 @@ class Edit(StatesGroup):
     cooldown = State()
     click_value = State()
     remind_text = State()
+    note = State()
 
 
 def main_text() -> str:
@@ -1210,9 +1244,47 @@ def mode_kb(mode: str):
     kb.button(text="Добавить приз", callback_data=f"adm:add:{mode}")
     kb.button(text="Удалить приз", callback_data=f"adm:del:{mode}")
     kb.button(text="Очистить все призы", callback_data=f"adm:clear:{mode}")
+    kb.button(text="Надписи рядом", callback_data=f"adm:nt:{mode}")
     kb.button(text="Назад", callback_data="adm:menu")
     kb.adjust(1)
     return kb.as_markup()
+
+
+def note_mode_text(mode: str) -> str:
+    c = note_cfg[mode]
+    return (
+        f"<b>Надписи рядом: {MODE_TITLES[mode]}</b>\n\n<blockquote>"
+        f"<b>Статус:</b> {'включено' if c['on'] else 'выключено'}\n"
+        f"<b>Ячеек с надписью:</b> {c['count']}</blockquote>\n\n"
+        "<i>Тексты задаются в карточке приза (кнопка «Надпись рядом»). Надпись появляется, когда "
+        "открыта пустая ячейка и в раунде есть скрытый приз с надписью. Получают её ближайшие пустые ячейки.</i>"
+    )
+
+
+def note_mode_kb(mode: str):
+    c = note_cfg[mode]
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Выключить" if c["on"] else "Включить", callback_data=f"adm:nt:{mode}:on")
+    for n in (1, 2, 3, 5):
+        kb.button(text=f"{'• ' if c['count'] == n else ''}{n} шт.", callback_data=f"adm:nt:{mode}:n:{n}")
+    kb.button(text="Назад", callback_data=f"adm:m:{mode}")
+    kb.adjust(1, 4, 1)
+    return kb.as_markup()
+
+
+@dp.callback_query(F.data.startswith("adm:nt:"), ADM)
+async def adm_nt(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    parts = call.data.split(":")
+    mode = valid_mode(parts[2])
+    if len(parts) > 3:
+        if parts[3] == "on":
+            note_cfg[mode]["on"] = not note_cfg[mode]["on"]
+        elif parts[3] == "n" and len(parts) > 4 and parts[4].isdigit() and 1 <= int(parts[4]) <= MAX_CELLS:
+            note_cfg[mode]["count"] = int(parts[4])
+        mark_dirty(urgent=True)
+    await safe_edit(call.message, note_mode_text(mode), reply_markup=note_mode_kb(mode))
+    await call.answer()
 
 
 def cancel_kb(mode: str):
@@ -2439,6 +2511,7 @@ def prize_text(name: str) -> str:
         f"<b>Сейчас:</b> {status_line(name)}\n"
         f"Всего круток в чате: {meta['spins']}\n"
         f"Выбито сегодня: {wins_today(name)}, всего: {prize_wins['total'].get(name, 0)}\n"
+        f"Надпись рядом: {html.escape(hidden_notes.get(name, '—'))}\n"
         f"Лежит в открытых раундах: {open_slots(name)}</blockquote>\n\n"
         "<i>Шанс: с какой вероятностью приз попадает в раунд. Шанс при нажатии = шанс × доля ячеек "
         "с этим призом. Шанс 0% убирает приз из новых раундов. Отбивка: после выигрыша приз остаётся "
@@ -2460,11 +2533,12 @@ def prize_kb(i: int, name: str):
     for n in (0, 300, 500, 650, 1000, 1500):
         label = "отбивка: нет" if n == 0 else f"отбивка {n}"
         kb.button(text=f"{'• ' if r['cooldown'] == n else ''}{label}", callback_data=f"adm:lim:k:{i}:{n}")
+    kb.button(text="Надпись рядом", callback_data=f"adm:lim:n:{i}")
     kb.button(text="Своё число отбивки", callback_data=f"adm:lim:kc:{i}")
     kb.button(text="Вернуть приз сейчас", callback_data=f"adm:lim:u:{i}")
     kb.button(text="Сбросить правила", callback_data=f"adm:lim:r:{i}")
     kb.button(text="Назад", callback_data="adm:lim")
-    kb.adjust(4, 3, 3, 2, 3, 2, 3, 3, 1, 1, 1, 1)
+    kb.adjust(4, 3, 3, 2, 3, 2, 3, 3, 1, 1, 1, 1, 1)
     return kb.as_markup()
 
 
@@ -2499,6 +2573,18 @@ async def adm_lim_prize(call: CallbackQuery, state: FSMContext):
         prize_rules.pop(name, None)
         prize_unlock.pop(name, None)
         mark_dirty(urgent=True)
+    elif action == "n":
+        await state.update_data(lim_name=name)
+        await state.set_state(Edit.note)
+        await safe_edit(
+            call.message,
+            f"<b>Надпись для {html.escape(name)}</b>\n\n<blockquote><i>Отправь текст, который появится в ячейке "
+            "рядом с открытой, когда приз скрыт. Например: «Повезёт в следующий раз». "
+            "Отправь «-», чтобы убрать.</i></blockquote>",
+            reply_markup=lim_cancel_kb(i),
+        )
+        await call.answer()
+        return
     elif action == "kc":
         await state.update_data(lim_name=name)
         await state.set_state(Edit.cooldown)
@@ -2536,6 +2622,24 @@ async def lim_cooldown_input(message: Message, state: FSMContext):
     r = dict(rule_of(name))
     r["cooldown"] = n
     prize_rules[name] = r
+    mark_dirty(urgent=True)
+    names = prize_names()
+    i = names.index(name) if name in names else 0
+    await message.answer(prize_text(name), reply_markup=prize_kb(i, name))
+
+
+@dp.message(Edit.note, PRIV, ADM, F.text, ~F.text.startswith("/"))
+async def lim_note_input(message: Message, state: FSMContext):
+    name = (await state.get_data()).get("lim_name")
+    text = (message.text or "").strip()[:40]
+    await state.clear()
+    if name is None:
+        await message.answer("<b>Данные устарели</b>, открой приз заново.")
+        return
+    if text in ("-", ""):
+        hidden_notes.pop(name, None)
+    else:
+        hidden_notes[name] = text
     mark_dirty(urgent=True)
     names = prize_names()
     i = names.index(name) if name in names else 0
