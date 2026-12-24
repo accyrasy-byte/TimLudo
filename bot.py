@@ -1142,7 +1142,7 @@ async def on_pick(call: CallbackQuery):
     if prize is None and game.get("notes"):
         free_nb = sorted(
             (j for j in range(len(cells)) if j != idx and cells[j] is None),
-            key=lambda j: (abs(j - idx), j),
+            key=lambda j: (abs(j - idx), random.random()),
         )
         for j in free_nb[: game.get("ncount", 1)]:
             cells[j] = ("note", random.choice(game["notes"]))
