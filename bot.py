@@ -1105,6 +1105,14 @@ async def on_pick(call: CallbackQuery):
     if msg is None:
         return
 
+    # приз закрыт отбивкой: в этой ячейке его нет, он переезжает в другую пустую ячейку
+    if prize is not None and lock_left(prize) > 0:
+        cells[idx] = None
+        free = [i for i, c in enumerate(cells) if c is None and i != idx]
+        if free:
+            cells[random.choice(free)] = prize
+        prize = None  # дальше идёт обычный путь «Пусто», приз никому не выдаётся
+
     if prize is None:
         await edit_reveal(
             msg,
@@ -2335,12 +2343,11 @@ def lock_left(name: str) -> int:
 
 
 def prize_slots(name: str, count: int) -> int:
-    """Сколько ячеек с этим призом попадёт в новый раунд с учётом отбивки, шанса и лимитов."""
+    """Сколько ячеек с этим призом попадёт в новый раунд с учётом шанса и лимитов.
+    Отбивка сюда не влияет: закрытый приз остаётся в сетке, но при нажатии не выпадает."""
     if name not in prize_rules:
         return count
     rule = rule_of(name)
-    if rule["cooldown"] > 0 and (lock_left(name) > 0 or open_slots(name) > 0):
-        return 0  # приз выбили и он ещё «отбивается» (или уже лежит в ожидающем раунде)
     if rule["chance"] <= 0:
         return 0
     if rule["chance"] < 100 and random.random() * 100 >= rule["chance"]:
@@ -2361,7 +2368,7 @@ def record_prize_win(name: str):
     for old in sorted(prize_wins["days"])[:-60]:
         prize_wins["days"].pop(old, None)
     cooldown = rule_of(name)["cooldown"]
-    if cooldown > 0:  # приз выбит: вернётся в ячейки, когда игроки прокрутят ещё cooldown раз
+    if cooldown > 0:  # приз выбит: откроется снова, когда игроки прокрутят ещё cooldown раз
         prize_unlock[name] = meta["spins"] + cooldown
     mark_dirty(urgent=True)
 
@@ -2378,7 +2385,7 @@ def rule_line(name: str) -> str:
 def status_line(name: str) -> str:
     left = lock_left(name)
     if left > 0:
-        return f"закрыт, вернётся через {left} круток"
+        return f"закрыт, откроется через {left} круток"
     return "доступен"
 
 
@@ -2394,10 +2401,10 @@ def lim_text() -> str:
         "<b>Лимиты, шанс и отбивка призов</b>\n\n"
         f"<blockquote>{rows}</blockquote>\n\n"
         f"<i>Всего круток в чате: {meta['spins']}.\n"
-        "Отбивка: после выигрыша приз пропадает из ячеек, пока игроки суммарно не прокрутят "
-        "заданное число раз. Шанс: вероятность, что приз попадёт в новый раунд. "
-        "Лимит: сколько раз приз может быть выбит. Открытые ячейки всегда показывают, "
-        "что реально лежало в раунде.</i>"
+        "Отбивка: после выигрыша приз остаётся в ячейках, но открыть его нельзя: при нажатии он "
+        "переезжает в другую ячейку, пока игроки суммарно не прокрутят заданное число раз. "
+        "Шанс: вероятность, что приз попадёт в новый раунд. Лимит: сколько раз приз может быть выбит. "
+        "Открытые ячейки всегда показывают, что реально лежало в раунде.</i>"
     )
 
 
@@ -2434,8 +2441,8 @@ def prize_text(name: str) -> str:
         f"Выбито сегодня: {wins_today(name)}, всего: {prize_wins['total'].get(name, 0)}\n"
         f"Лежит в открытых раундах: {open_slots(name)}</blockquote>\n\n"
         "<i>Шанс: с какой вероятностью приз попадает в раунд. Шанс при нажатии = шанс × доля ячеек "
-        "с этим призом. Шанс 0% убирает приз из новых раундов. Отбивка: после выигрыша приз вернётся, "
-        "когда прокрутят столько раз.</i>"
+        "с этим призом. Шанс 0% убирает приз из новых раундов. Отбивка: после выигрыша приз остаётся "
+        "в сетке, но не выпадает при нажатии, пока игроки не прокрутят столько раз.</i>"
     )
 
 
@@ -2485,7 +2492,7 @@ async def adm_lim_prize(call: CallbackQuery, state: FSMContext):
         r[field] = max(0, min(cap, int(parts[4])))
         prize_rules[name] = r
         mark_dirty(urgent=True)
-    elif action == "u":  # вернуть приз в ячейки сразу, не дожидаясь отбивки
+    elif action == "u":  # вернуть приз в открытые сразу, не дожидаясь отбивки
         prize_unlock.pop(name, None)
         mark_dirty(urgent=True)
     elif action == "r":
@@ -2498,7 +2505,7 @@ async def adm_lim_prize(call: CallbackQuery, state: FSMContext):
         await safe_edit(
             call.message,
             f"<b>Отбивка для {html.escape(name)}</b>\n\n<blockquote><i>Отправь число: сколько раз игроки "
-            f"суммарно должны прокрутить после выигрыша, чтобы приз вернулся (0 = без отбивки).</i></blockquote>",
+            f"суммарно должны прокрутить после выигрыша, чтобы приз снова открылся (0 = без отбивки).</i></blockquote>",
             reply_markup=lim_cancel_kb(i),
         )
         await call.answer()
