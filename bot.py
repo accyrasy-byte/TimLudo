@@ -101,6 +101,7 @@ GIFT_TEXT_HTML = (
     "🎉 <b>Поздравляю с выигрышем!</b>\n\n"
     f"<i>Оставьте, пожалуйста, отзыв со скриншотом тут</i> — <b>{REVIEW_USER}</b>"
 )
+REMIND_TEXT = "🎰 Крути 777! Призы от Мишки 🐻 до NFT 💎 Даже обычные комбинации дают шанс на Мишку!"
 MEDIA_DIR = Path(__file__).resolve().parent / "media"  # видео для бонуса: bonus_win.mp4, bonus_lose.mp4
 MAX_CELLS = 25
 SETTINGS_FILE = "settings.json"
@@ -158,11 +159,13 @@ bonus: dict = {
 }
 streaks: dict[str, int] = {}  # id игрока -> крутки подряд без комбинации
 # правила призов: название -> {"chance": % попадания в раунд, "daily": лимит в день, "total": лимит всего} (0 = без лимита)
+click_rules: dict[str, dict[str, float]] = {}  # комбинация -> {приз: шанс при нажатии, %}
+remind: dict = {"on": True, "minutes": 15, "text": REMIND_TEXT}  # напоминание, если никто не крутит
 prize_rules: dict[str, dict] = {}
 prize_wins: dict = {"days": {}, "total": {}}  # сколько раз выбит каждый приз
 prize_unlock: dict[str, int] = {}  # приз -> при каком общем числе круток он вернётся в ячейки
 meta: dict = {"spins": 0}          # сколько всего круток сделали игроки
-store_state = {"dirty": False, "urgent": False, "last": 0.0}
+store_state = {"dirty": False, "urgent": False, "last": 0.0, "safe": False, "keep": 0.0, "retry": 0.0}
 data_msg = {"id": None}
 
 
@@ -171,7 +174,7 @@ def snapshot() -> dict:
         "settings": settings, "auto": auto_state["on"], "stats": stats,
         "totals": totals, "stats_cfg": stats_cfg, "pinned": pinned, "spent": spent,
         "bonus": bonus, "streaks": streaks, "prize_rules": prize_rules, "prize_wins": prize_wins,
-        "prize_unlock": prize_unlock, "meta": meta,
+        "prize_unlock": prize_unlock, "meta": meta, "click_rules": click_rules, "remind": remind,
     }
 
 
@@ -303,6 +306,26 @@ def apply_data(data: dict):
                     streaks[str(k)] = int(v)
             except Exception:
                 pass
+    cr = data.get("click_rules")
+    if isinstance(cr, dict):
+        click_rules.clear()
+        for mode, d in cr.items():
+            if mode in settings and isinstance(d, dict):
+                for name, x in d.items():
+                    try:
+                        if 0 <= float(x) <= 100:
+                            click_rules.setdefault(mode, {})[str(name)] = float(x)
+                    except Exception:
+                        pass
+    rm = data.get("remind")
+    if isinstance(rm, dict):
+        try:
+            remind["on"] = bool(rm.get("on", True))
+            if 1 <= int(rm.get("minutes", 15)) <= 1440:
+                remind["minutes"] = int(rm["minutes"])
+            remind["text"] = str(rm.get("text") or REMIND_TEXT)[:1000]
+        except Exception as e:
+            log.warning("не удалось прочитать настройки напоминания: %s", e)
     pn = data.get("pinned")
     if isinstance(pn, dict):
         pinned.clear()
@@ -344,11 +367,24 @@ def mention(user) -> str:
     return f'<a href="tg://user?id={user.id}">{html.escape(user.full_name)}</a>'
 
 
+def click_slots(mode: str, name: str, count: int) -> int:
+    """Если для приза задан шанс при нажатии, число ячеек выводится из него (с вероятностным округлением)."""
+    x = click_rules.get(mode, {}).get(name)
+    if x is None:
+        return count
+    exact = x * settings[mode]["cells"] / 100
+    base = int(exact)
+    return base + (1 if random.random() < exact - base else 0)
+
+
 def make_cells(mode: str) -> list:
     cfg = settings[mode]
     cells = []
+    left = cfg["cells"]
     for name, count in cfg["prizes"]:
-        cells += [name] * prize_slots(name, count)
+        slots = min(prize_slots(name, click_slots(mode, name, count)), left)
+        cells += [name] * slots
+        left -= slots
     cells += [None] * (cfg["cells"] - len(cells))  # None = пустая ячейка
     random.shuffle(cells)
     return cells
@@ -626,30 +662,52 @@ DATA_TAG = "#botdata"
 save_lock = asyncio.Lock()
 
 
-async def _storage_load() -> bool:
-    async for m in ub.iter_messages("me", search=DATA_TAG, limit=10):
+async def tagged_files(limit: int = 30) -> list:
+    """Файлы с данными бота в «Избранном», от новых к старым."""
+    out = []
+    async for m in ub.iter_messages("me", search=DATA_TAG, limit=limit):
         if m.file and (m.message or "").strip() == DATA_TAG:
-            raw = await m.download_media(bytes)
-            apply_data(json.loads(raw.decode("utf-8")))
-            data_msg["id"] = m.id
-            log.info("Настройки и статистика загружены из Избранного")
-            return True
-    return False
+            out.append(m)
+    return out
 
 
-async def storage_load() -> bool:
+async def _storage_load() -> bool:
+    files = await tagged_files(10)
+    if not files:
+        return False
+    raw = await files[0].download_media(bytes)
+    apply_data(json.loads(raw.decode("utf-8")))
+    data_msg["id"] = files[0].id
+    log.info("Настройки и статистика загружены из Избранного")
+    return True
+
+
+async def storage_load():
+    """True: данные загружены. False: сохранённых данных нет (это нормально для нового аккаунта).
+    None: загрузить не удалось. Тогда сохранение приостановлено, чтобы не затереть данные настройками по умолчанию."""
     if ub is None:
         return False
     try:
-        return await asyncio.wait_for(_storage_load(), 60)
+        found = await asyncio.wait_for(_storage_load(), 60)
     except Exception as e:
         log.warning("storage load error: %s", err_text(e))
-        return False
+        return None
+    store_state["safe"] = True
+    return found
+
+
+async def prune_backups():
+    """Оставляем 6 последних файлов с данными: это резервные копии для /restore."""
+    try:
+        for m in (await tagged_files(40))[6:]:
+            await ub.delete_messages("me", [m.id])
+    except Exception as e:
+        log.warning("prune error: %s", err_text(e))
 
 
 async def storage_save():
-    if ub is None:
-        return
+    if ub is None or not store_state["safe"]:
+        return  # данные ещё не загружены: сохранять нельзя, иначе затрём их настройками по умолчанию
     async with save_lock:
         buf = io.BytesIO(json.dumps(snapshot(), ensure_ascii=False).encode("utf-8"))
         buf.name = "bot_data.json"
@@ -657,7 +715,12 @@ async def storage_save():
             ub.send_file("me", buf, caption=DATA_TAG, force_document=True), 60
         )
         old, data_msg["id"] = data_msg["id"], new.id
-        if old:
+        if not old:
+            return
+        if time.time() - store_state["keep"] >= 3600:
+            store_state["keep"] = time.time()  # раз в час предыдущий файл остаётся как резервная копия
+            await prune_backups()
+        else:
             try:
                 await ub.delete_messages("me", [old])
             except Exception:
@@ -667,7 +730,14 @@ async def storage_save():
 async def storage_loop():
     while True:
         await asyncio.sleep(3)
-        if not store_state["dirty"] or ub is None:
+        if ub is None:
+            continue
+        if not store_state["safe"]:  # загрузка не удалась: пробуем снова раз в 30 секунд
+            if time.time() - store_state["retry"] >= 30:
+                store_state["retry"] = time.time()
+                await storage_load()
+            continue
+        if not store_state["dirty"]:
             continue
         wait = 3 if store_state["urgent"] else 30
         if time.time() - store_state["last"] < wait:
@@ -678,6 +748,49 @@ async def storage_loop():
         except Exception as e:
             log.warning("storage save error: %s", err_text(e))
             store_state["dirty"] = True
+
+
+@dp.message(Command("restore"), PRIV, ADM)
+async def cmd_restore(message: Message):
+    if ub is None:
+        await message.answer("<b>Аккаунт выдачи не подключён</b>")
+        return
+    try:
+        items = await asyncio.wait_for(tagged_files(30), 40)
+    except Exception as e:
+        await message.answer(f"<b>Не удалось получить копии:</b> {html.escape(err_text(e))}")
+        return
+    if not items:
+        await message.answer("<b>В «Избранном» нет сохранённых копий</b>")
+        return
+    tz = now_local().tzinfo
+    kb = InlineKeyboardBuilder()
+    for m in items[:6]:
+        when = m.date.astimezone(tz).strftime("%d.%m %H:%M")
+        kb.button(text=f"{when} ({max(1, round(m.file.size / 1024))} КБ)", callback_data=f"rs:{m.id}")
+    kb.adjust(1)
+    await message.answer(
+        "<b>Резервные копии настроек</b>\n\n<blockquote><i>Выбери копию, чтобы вернуть призы, статистику и "
+        "настройки. Сверху самая свежая. Если после сбоя настройки сбросились, обычно нужна не самая "
+        "верхняя копия, а предыдущая.</i></blockquote>",
+        reply_markup=kb.as_markup(),
+    )
+
+
+@dp.callback_query(F.data.startswith("rs:"), ADM)
+async def cb_restore(call: CallbackQuery):
+    try:
+        mid = int(call.data[3:])
+        m = await asyncio.wait_for(ub.get_messages("me", ids=mid), 30)
+        raw = await asyncio.wait_for(m.download_media(bytes), 60)
+        apply_data(json.loads(raw.decode("utf-8")))
+    except Exception as e:
+        await call.answer(f"Не удалось: {err_text(e)}"[:190], show_alert=True)
+        return
+    store_state["safe"] = True
+    mark_dirty(urgent=True)
+    await call.answer("Восстановлено")
+    await safe_edit(call.message, "<b>Данные восстановлены из копии</b>\n\n<i>Проверь призы в панели (/start).</i>")
 
 
 # ================== СТАТИСТИКА КРУТОК ==================
@@ -885,6 +998,8 @@ async def on_slot(message: Message):
             await asyncio.wait_for(READY.wait(), 45)
         except asyncio.TimeoutError:
             return
+    last_spin[message.chat.id] = time.time()  # напоминание отсчитывает паузу от последней крутки
+    reminded.discard(message.chat.id)
     record_spin(user)         # считаем все крутки, не только выигрышные
     note_spin(message.chat.id)  # каждые N круток обновляется закреплённая статистика
     mode = COMBOS.get(message.dice.value)
@@ -1030,6 +1145,8 @@ class Edit(StatesGroup):
     bonus_prize = State()
     bonus_video = State()
     cooldown = State()
+    click_value = State()
+    remind_text = State()
 
 
 def main_text() -> str:
@@ -1059,6 +1176,8 @@ def main_kb():
     kb.button(text="Расход звёзд", callback_data="adm:spent")
     kb.button(text="Бонус за серию круток", callback_data="adm:bonus")
     kb.button(text="Лимиты и шанс призов", callback_data="adm:lim")
+    kb.button(text="Шанс при нажатии", callback_data="adm:ck")
+    kb.button(text="Напоминание в чате", callback_data="adm:remind")
     kb.adjust(1)
     return kb.as_markup()
 
@@ -1742,7 +1861,7 @@ async def finish_login(message: Message, state: FSMContext, client: TelegramClie
         except Exception:
             pass
     attach_handlers(client)
-    if not await storage_load():  # у нового аккаунта данных нет: сохраняем текущие
+    if await storage_load() is False:  # у нового аккаунта данных точно нет: сохраняем текущие
         mark_dirty(urgent=True)
     login_tmp.pop(message.from_user.id, None)
     await state.clear()
@@ -2416,6 +2535,276 @@ async def lim_cooldown_input(message: Message, state: FSMContext):
     await message.answer(prize_text(name), reply_markup=prize_kb(i, name))
 
 
+# ================== ШАНС ПРИЗА ПРИ НАЖАТИИ ЯЧЕЙКИ ==================
+def ck_auto(mode: str, name: str) -> float:
+    """Шанс при нажатии, который получается из настроенного количества ячеек с призом."""
+    cfg = settings[mode]
+    cnt = sum(c for n, c in cfg["prizes"] if n == name)
+    return cnt / cfg["cells"] * 100
+
+
+def ck_value(mode: str, name: str) -> float | None:
+    return click_rules.get(mode, {}).get(name)
+
+
+def ck_effective(mode: str, name: str) -> float:
+    """Итоговый шанс с учётом остальных правил (шанс попадания в раунд, отбивка)."""
+    base = ck_value(mode, name)
+    base = ck_auto(mode, name) if base is None else base
+    if lock_left(name) > 0:
+        return 0.0
+    return base * rule_of(name)["chance"] / 100
+
+
+def fmt_pct(x: float) -> str:
+    return f"{x:.1f}".rstrip("0").rstrip(".").replace(".", ",") + "%"
+
+
+def ck_modes_text() -> str:
+    return (
+        "<b>Шанс при нажатии</b>\n\n"
+        "<blockquote><i>Здесь задаётся шанс, что в ячейке, куда нажмёт игрок, окажется нужный приз "
+        "(NFT, мишка и т.д.). Бот подбирает число таких ячеек в раунде так, чтобы шанс был именно "
+        "таким. Открытые ячейки показывают реальную раскладку раунда.</i></blockquote>\n\n"
+        "<b>Выбери комбинацию:</b>"
+    )
+
+
+def ck_modes_kb():
+    kb = InlineKeyboardBuilder()
+    for mode, title in MODE_TITLES.items():
+        kb.button(text=title, callback_data=f"adm:ck:m:{mode}")
+    kb.button(text="Назад", callback_data="adm:menu")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def ck_mode_text(mode: str) -> str:
+    cfg = settings[mode]
+    rows = []
+    for name, _ in cfg["prizes"]:
+        v = ck_value(mode, name)
+        shown = f"задан {fmt_pct(v)}" if v is not None else f"авто {fmt_pct(ck_auto(mode, name))}"
+        rows.append(f"{html.escape(name)}: {shown}")
+    body = "\n".join(rows) or "<i>В этой комбинации нет призов</i>"
+    return f"<b>Шанс при нажатии: {MODE_TITLES[mode]}</b>\n\n<blockquote>{body}</blockquote>\n\n<i>Выбери приз.</i>"
+
+
+def ck_mode_kb(mode: str):
+    kb = InlineKeyboardBuilder()
+    for i, (name, _) in enumerate(settings[mode]["prizes"]):
+        v = ck_value(mode, name)
+        shown = fmt_pct(v) if v is not None else "авто"
+        kb.button(text=f"{name[:24]}: {shown}", callback_data=f"adm:ck:p:{mode}:{i}")
+    kb.button(text="Назад", callback_data="adm:ck")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def ck_prize_text(mode: str, name: str) -> str:
+    v = ck_value(mode, name)
+    cfg = settings[mode]
+    lines = [
+        f"<b>Сейчас:</b> {'задан ' + fmt_pct(v) if v is not None else 'авто ' + fmt_pct(ck_auto(mode, name))}",
+        f"<b>Итог с учётом остальных правил:</b> {fmt_pct(ck_effective(mode, name))}",
+        f"<b>Ячеек в раунде:</b> {cfg['cells']}",
+    ]
+    return (
+        f"<b>{html.escape(name)}</b>, {MODE_TITLES[mode]}\n\n<blockquote>" + "\n".join(lines) + "</blockquote>\n\n"
+        "<i>Шанс, что нажатая ячейка окажется с этим призом. «Авто» оставляет то количество ячеек, "
+        "которое задано в разделе комбинации. Итог может быть меньше, если у приза есть шанс попадания "
+        "в раунд или идёт отбивка (раздел «Лимиты и шанс призов»).</i>"
+    )
+
+
+def ck_prize_kb(mode: str, i: int, name: str):
+    v = ck_value(mode, name)
+    kb = InlineKeyboardBuilder()
+    kb.button(text=("• " if v is None else "") + "Авто", callback_data=f"adm:ck:s:{mode}:{i}:a")
+    for n in (0, 1, 2, 3, 5, 10, 25, 50, 75, 100):
+        kb.button(text=("• " if v is not None and abs(v - n) < 1e-9 else "") + f"{n}%", callback_data=f"adm:ck:s:{mode}:{i}:{n}")
+    kb.button(text="Своё число", callback_data=f"adm:ck:c:{mode}:{i}")
+    kb.button(text="Назад", callback_data=f"adm:ck:m:{mode}")
+    kb.adjust(1, 4, 4, 2, 1, 1)
+    return kb.as_markup()
+
+
+@dp.callback_query(F.data == "adm:ck", ADM)
+async def adm_ck(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await safe_edit(call.message, ck_modes_text(), reply_markup=ck_modes_kb())
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("adm:ck:"), ADM)
+async def adm_ck_nav(call: CallbackQuery, state: FSMContext):
+    parts = call.data.split(":")  # adm:ck:<действие>:<режим>[:<номер приза>[:<значение>]]
+    try:
+        action, mode = parts[2], valid_mode(parts[3])
+        if action == "m":
+            await state.clear()
+            await safe_edit(call.message, ck_mode_text(mode), reply_markup=ck_mode_kb(mode))
+            await call.answer()
+            return
+        i = int(parts[4])
+        name = settings[mode]["prizes"][i][0]
+    except (IndexError, ValueError):
+        await call.answer("Список изменился, открой заново", show_alert=True)
+        return
+    if action == "s" and len(parts) > 5:
+        val = parts[5]
+        if val == "a":
+            click_rules.get(mode, {}).pop(name, None)
+        elif val.isdigit() and 0 <= int(val) <= 100:
+            click_rules.setdefault(mode, {})[name] = float(val)
+        mark_dirty(urgent=True)
+    elif action == "c":
+        await state.update_data(ck_mode=mode, ck_name=name)
+        await state.set_state(Edit.click_value)
+        kb = InlineKeyboardBuilder()
+        kb.button(text="Отмена", callback_data=f"adm:ck:p:{mode}:{i}")
+        await safe_edit(
+            call.message,
+            f"<b>{html.escape(name)}: свой шанс</b>\n\n<blockquote><i>Отправь число от 0 до 100, можно с "
+            "десятичной частью (например 2,5).</i></blockquote>",
+            reply_markup=kb.as_markup(),
+        )
+        await call.answer()
+        return
+    await safe_edit(call.message, ck_prize_text(mode, name), reply_markup=ck_prize_kb(mode, i, name))
+    await call.answer("Сохранено" if action == "s" else None)
+
+
+@dp.message(Edit.click_value, PRIV, ADM, F.text, ~F.text.startswith("/"))
+async def ck_value_input(message: Message, state: FSMContext):
+    data = await state.get_data()
+    mode, name = data.get("ck_mode"), data.get("ck_name")
+    try:
+        x = float((message.text or "").strip().replace(",", "."))
+        assert 0 <= x <= 100
+    except Exception:
+        await message.answer("<b>Нужно число от 0 до 100</b>")
+        return
+    await state.clear()
+    if mode not in settings or name is None:
+        await message.answer("<b>Данные устарели</b>, открой раздел заново: /start")
+        return
+    click_rules.setdefault(mode, {})[name] = round(x, 2)
+    mark_dirty(urgent=True)
+    names = [n for n, _ in settings[mode]["prizes"]]
+    i = names.index(name) if name in names else 0
+    await message.answer(ck_prize_text(mode, name), reply_markup=ck_prize_kb(mode, i, name))
+
+
+# ================== НАПОМИНАНИЕ В ЧАТЕ, ЕСЛИ НИКТО НЕ КРУТИТ ==================
+last_spin: dict[int, float] = {}  # чат -> когда в последний раз крутили
+reminded: set[int] = set()        # чаты, где напоминание уже отправлено после последней крутки
+
+
+def remind_text_screen() -> str:
+    return (
+        "<b>Напоминание в чате</b>\n\n<blockquote>"
+        f"<b>Статус:</b> {'включено' if remind['on'] else 'выключено'}\n"
+        f"<b>Если никто не крутит:</b> {remind['minutes']} мин\n"
+        f"<b>Текст:</b>\n{html.escape(remind['text'])}</blockquote>\n\n"
+        "<i>Напоминание отправляется один раз после паузы. Новая крутка запускает отсчёт заново.</i>"
+    )
+
+
+def remind_kb():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Выключить" if remind["on"] else "Включить", callback_data="adm:remind:on")
+    for m in (10, 15, 30, 60):
+        kb.button(text=f"{'• ' if remind['minutes'] == m else ''}{m} мин", callback_data=f"adm:remind:min:{m}")
+    kb.button(text="Изменить текст", callback_data="adm:remind:text")
+    kb.button(text="Отправить сейчас (проверка)", callback_data="adm:remind:test")
+    kb.button(text="Назад", callback_data="adm:menu")
+    kb.adjust(1, 4, 1, 1, 1)
+    return kb.as_markup()
+
+
+async def send_remind(chat_id: int):
+    try:
+        await bot.send_message(chat_id, remind["text"])
+    except TelegramBadRequest:  # в тексте сломанная разметка: шлём как обычный текст
+        await bot.send_message(chat_id, remind["text"], parse_mode=None)
+
+
+@dp.callback_query(F.data == "adm:remind", ADM)
+async def adm_remind(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await safe_edit(call.message, remind_text_screen(), reply_markup=remind_kb())
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("adm:remind:"), ADM)
+async def adm_remind_set(call: CallbackQuery, state: FSMContext):
+    parts = call.data.split(":")
+    key = parts[2]
+    if key == "on":
+        remind["on"] = not remind["on"]
+    elif key == "min" and len(parts) > 3 and parts[3].isdigit() and 1 <= int(parts[3]) <= 1440:
+        remind["minutes"] = int(parts[3])
+    elif key == "test":
+        sent = 0
+        for chat_id in ALLOWED_CHAT_IDS:
+            try:
+                await send_remind(chat_id)
+                sent += 1
+            except Exception as e:
+                log.warning("не удалось отправить напоминание в %s: %s", chat_id, e)
+        await call.answer(f"Отправлено в чатов: {sent}", show_alert=True)
+        return
+    elif key == "text":
+        await state.set_state(Edit.remind_text)
+        kb = InlineKeyboardBuilder()
+        kb.button(text="Отмена", callback_data="adm:remind")
+        await safe_edit(
+            call.message,
+            "<b>Текст напоминания</b>\n\n<blockquote><i>Отправь новый текст. Можно с жирным, курсивом и эмодзи.</i></blockquote>",
+            reply_markup=kb.as_markup(),
+        )
+        await call.answer()
+        return
+    else:
+        await call.answer()
+        return
+    mark_dirty(urgent=True)
+    await safe_edit(call.message, remind_text_screen(), reply_markup=remind_kb())
+    await call.answer("Сохранено")
+
+
+@dp.message(Edit.remind_text, PRIV, ADM, F.text, ~F.text.startswith("/"))
+async def remind_text_input(message: Message, state: FSMContext):
+    text = message.html_text
+    if len(text) > 1000:
+        await message.answer("<b>Слишком длинный текст</b> (максимум 1000 символов)")
+        return
+    remind["text"] = text
+    mark_dirty(urgent=True)
+    await state.clear()
+    await message.answer(remind_text_screen(), reply_markup=remind_kb())
+
+
+async def remind_loop():
+    """Если в чате никто не крутил заданное время, отправляет напоминание (один раз за паузу)."""
+    await READY.wait()
+    while True:
+        await asyncio.sleep(30)
+        if not remind["on"]:
+            continue
+        now = time.time()
+        for chat_id in ALLOWED_CHAT_IDS:
+            started = last_spin.setdefault(chat_id, now)  # отсчёт от последней крутки или от запуска бота
+            if chat_id in reminded or now - started < remind["minutes"] * 60:
+                continue
+            reminded.add(chat_id)  # одно напоминание за паузу, даже если отправка не удалась
+            try:
+                await send_remind(chat_id)
+            except Exception as e:
+                log.warning("не удалось отправить напоминание в %s: %s", chat_id, e)
+
+
 # ================== ЗАПУСК, ОБСЛУЖИВАНИЕ, ОШИБКИ ==================
 @dp.errors()
 async def on_error(event: ErrorEvent):
@@ -2437,7 +2826,12 @@ async def adm_status(message: Message):
     up = int(time.time() - START_TIME)
     h, rem = divmod(up, 3600)
     userbot = "подключён" if ub is not None else "не подключён (/login)"
-    storage = "в Избранном аккаунта" if data_msg["id"] else "только локально (после перезапуска сбросится)"
+    if ub is None:
+        storage = "только локально (после перезапуска сбросится)"
+    elif not store_state["safe"]:
+        storage = "НЕ загружены из Избранного, сохранение приостановлено (бот повторяет попытку)"
+    else:
+        storage = "в Избранном аккаунта"
     await message.answer(
         "<b>Состояние бота</b>\n\n"
         f"<blockquote><b>Аккаунт выдачи:</b> {userbot}\n"
@@ -2474,9 +2868,9 @@ async def init_services():
             log.info("Жду %s сек перед подключением аккаунта выдачи", USERBOT_START_DELAY)
             await asyncio.sleep(USERBOT_START_DELAY)
         await start_userbot()
-        spawn(storage_loop())
         if ub is not None:
             await storage_load()
+        spawn(storage_loop())
     except Exception:
         log.exception("Ошибка при запуске аккаунта выдачи")
     finally:
@@ -2527,7 +2921,7 @@ async def on_shutdown():
     log.info("Остановка бота")
     if ub is not None:
         try:
-            if store_state["dirty"]:
+            if store_state["dirty"] and store_state["safe"]:
                 await asyncio.wait_for(storage_save(), 12)
         except Exception as e:
             log.warning("не удалось сохранить данные при остановке: %s", e)
@@ -2562,6 +2956,7 @@ async def main():
     spawn(init_services())
     spawn(ready_fallback())
     spawn(maintenance_loop())
+    spawn(remind_loop())
     spawn(keep_alive())
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
