@@ -159,7 +159,6 @@ bonus: dict = {
 }
 streaks: dict[str, int] = {}  # id игрока -> крутки подряд без комбинации
 # правила призов: название -> {"chance": % попадания в раунд, "daily": лимит в день, "total": лимит всего} (0 = без лимита)
-click_rules: dict[str, dict[str, float]] = {}  # комбинация -> {приз: шанс при нажатии, %}
 remind: dict = {"on": True, "minutes": 15, "text": REMIND_TEXT}  # напоминание, если никто не крутит
 prize_rules: dict[str, dict] = {}
 prize_wins: dict = {"days": {}, "total": {}}  # сколько раз выбит каждый приз
@@ -175,7 +174,7 @@ def snapshot() -> dict:
         "settings": settings, "auto": auto_state["on"], "stats": stats,
         "totals": totals, "stats_cfg": stats_cfg, "pinned": pinned, "spent": spent,
         "bonus": bonus, "streaks": streaks, "prize_rules": prize_rules, "prize_wins": prize_wins,
-        "prize_unlock": prize_unlock, "meta": meta, "click_rules": click_rules, "remind": remind,
+        "prize_unlock": prize_unlock, "meta": meta, "remind": remind,
         "note_set": note_set,
     }
 
@@ -322,17 +321,6 @@ def apply_data(data: dict):
                     streaks[str(k)] = int(v)
             except Exception:
                 pass
-    cr = data.get("click_rules")
-    if isinstance(cr, dict):
-        click_rules.clear()
-        for mode, d in cr.items():
-            if mode in settings and isinstance(d, dict):
-                for name, x in d.items():
-                    try:
-                        if 0 <= float(x) <= 100:
-                            click_rules.setdefault(mode, {})[str(name)] = float(x)
-                    except Exception:
-                        pass
     rm = data.get("remind")
     if isinstance(rm, dict):
         try:
@@ -383,22 +371,12 @@ def mention(user) -> str:
     return f'<a href="tg://user?id={user.id}">{html.escape(user.full_name)}</a>'
 
 
-def click_slots(mode: str, name: str, count: int) -> int:
-    """Если для приза задан шанс при нажатии, число ячеек выводится из него (с вероятностным округлением)."""
-    x = click_rules.get(mode, {}).get(name)
-    if x is None:
-        return count
-    exact = x * settings[mode]["cells"] / 100
-    base = int(exact)
-    return base + (1 if random.random() < exact - base else 0)
-
-
 def make_cells(mode: str) -> list:
     cfg = settings[mode]
     cells = []
     left = cfg["cells"]
     for name, count in cfg["prizes"]:
-        slots = min(prize_slots(name, click_slots(mode, name, count)), left)
+        slots = min(prize_slots(name, count), left)
         cells += [name] * slots
         left -= slots
     cells += [None] * (cfg["cells"] - len(cells))  # None = пустая ячейка
@@ -1134,16 +1112,17 @@ async def on_pick(call: CallbackQuery):
             cells[random.choice(free)] = prize
         prize = None  # дальше идёт обычный путь «Пусто», приз никому не выдаётся
 
+    # надпись появляется при любом открытии: соседние ячейки (пустые или с призами) заменяются текстом
     note = game.get("note")
-    if prize is None and note and note["text"] and random.random() * 100 < note["chance"]:
-        empty = [j for j in range(len(cells)) if j != idx and cells[j] is None]
+    if note and note["text"] and random.random() * 100 < note["chance"]:
+        others = [j for j in range(len(cells)) if j != idx]
         if note["pos"] == "left":
-            cand = sorted((j for j in empty if j < idx), reverse=True)
+            cand = sorted((j for j in others if j < idx), reverse=True)
         elif note["pos"] == "right":
-            cand = sorted(j for j in empty if j > idx)
+            cand = sorted(j for j in others if j > idx)
         else:
-            random.shuffle(empty)
-            cand = empty
+            random.shuffle(others)
+            cand = others
         for j in cand[: note["count"]]:
             cells[j] = ("note", note["text"])
     if prize is None:
@@ -1186,7 +1165,6 @@ class Edit(StatesGroup):
     bonus_prize = State()
     bonus_video = State()
     cooldown = State()
-    click_value = State()
     remind_text = State()
     note = State()
 
@@ -1208,8 +1186,7 @@ def main_text() -> str:
 
 def main_kb():
     kb = InlineKeyboardBuilder()
-    for mode, title in MODE_TITLES.items():
-        kb.button(text=title, callback_data=f"adm:m:{mode}")
+    kb.button(text="Комбинации", callback_data="adm:cmb")
     kb.button(
         text=f"Автовыдача: {'выключить' if auto_state['on'] else 'включить'}",
         callback_data="adm:auto",
@@ -1218,11 +1195,26 @@ def main_kb():
     kb.button(text="Расход звёзд", callback_data="adm:spent")
     kb.button(text="Бонус за серию круток", callback_data="adm:bonus")
     kb.button(text="Лимиты и шанс призов", callback_data="adm:lim")
-    kb.button(text="Шанс при нажатии", callback_data="adm:ck")
     kb.button(text="Надписи рядом", callback_data="adm:ntm")
     kb.button(text="Напоминание в чате", callback_data="adm:remind")
     kb.adjust(1)
     return kb.as_markup()
+
+
+def combos_kb():
+    kb = InlineKeyboardBuilder()
+    for mode, title in MODE_TITLES.items():
+        kb.button(text=title, callback_data=f"adm:m:{mode}")
+    kb.button(text="Назад", callback_data="adm:menu")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+@dp.callback_query(F.data == "adm:cmb", ADM)
+async def adm_cmb(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await safe_edit(call.message, "<b>Комбинации</b>\n\n<i>Выбери, какую настроить.</i>", reply_markup=combos_kb())
+    await call.answer()
 
 
 def mode_text(mode: str) -> str:
@@ -1261,7 +1253,7 @@ def note_text() -> str:
         f"<b>Ячеек с текстом:</b> {note_set['count']}\n"
         f"<b>Шанс появления:</b> {note_set['chance']}%\n"
         f"<b>Комбинации:</b> {modes}</blockquote>\n\n"
-        "<i>Появляется, когда игрок открывает пустую ячейку. Текст не привязан к призу.</i>"
+        "<i>Появляется при каждом открытии ячейки. Призы в соседних ячейках заменяются текстом. Текст не привязан к призу.</i>"
     )
 
 
@@ -2533,31 +2525,15 @@ def lim_kb():
     return kb.as_markup()
 
 
-def click_lines(name: str) -> str:
-    """Реальный шанс получить приз при нажатии ячейки в каждой комбинации."""
-    r = rule_of(name)
-    left = lock_left(name)
-    lines = []
-    for mode, c in settings.items():
-        cnt = sum(k for n, k in c["prizes"] if n == name)
-        if not cnt:
-            continue
-        eff = 0.0 if left > 0 else cnt / c["cells"] * 100 * r["chance"] / 100
-        lines.append(f"{MODE_TITLES[mode]}: {eff:.1f}% ({cnt} из {c['cells']} ячеек, шанс {r['chance']}%)")
-    return "\n".join(lines) or "в комбинациях не используется"
-
-
 def prize_text(name: str) -> str:
     return (
         f"<b>{html.escape(name)}</b>\n\n"
         f"<blockquote>{rule_line(name)}\n"
-        f"<b>Шанс получить при нажатии ячейки:</b>\n{click_lines(name)}\n"
         f"<b>Сейчас:</b> {status_line(name)}\n"
         f"Всего круток в чате: {meta['spins']}\n"
         f"Выбито сегодня: {wins_today(name)}, всего: {prize_wins['total'].get(name, 0)}\n"
         f"Лежит в открытых раундах: {open_slots(name)}</blockquote>\n\n"
-        "<i>Шанс: с какой вероятностью приз попадает в раунд. Шанс при нажатии = шанс × доля ячеек "
-        "с этим призом. Шанс 0% убирает приз из новых раундов. Отбивка: после выигрыша приз остаётся "
+        "<i>Шанс: с какой вероятностью приз попадает в раунд. Шанс 0% убирает приз из новых раундов. Отбивка: после выигрыша приз остаётся "
         "в сетке, но не выпадает при нажатии, пока игроки не прокрутят столько раз.</i>"
     )
 
@@ -2665,167 +2641,6 @@ async def nt_text_input(message: Message, state: FSMContext):
     note_set["text"] = "" if text == "-" else text
     mark_dirty(urgent=True)
     await message.answer(note_text(), reply_markup=note_kb())
-
-
-# ================== ШАНС ПРИЗА ПРИ НАЖАТИИ ЯЧЕЙКИ ==================
-def ck_auto(mode: str, name: str) -> float:
-    """Шанс при нажатии, который получается из настроенного количества ячеек с призом."""
-    cfg = settings[mode]
-    cnt = sum(c for n, c in cfg["prizes"] if n == name)
-    return cnt / cfg["cells"] * 100
-
-
-def ck_value(mode: str, name: str) -> float | None:
-    return click_rules.get(mode, {}).get(name)
-
-
-def ck_effective(mode: str, name: str) -> float:
-    """Итоговый шанс с учётом остальных правил (шанс попадания в раунд, отбивка)."""
-    base = ck_value(mode, name)
-    base = ck_auto(mode, name) if base is None else base
-    if lock_left(name) > 0:
-        return 0.0
-    return base * rule_of(name)["chance"] / 100
-
-
-def fmt_pct(x: float) -> str:
-    return f"{x:.1f}".rstrip("0").rstrip(".").replace(".", ",") + "%"
-
-
-def ck_modes_text() -> str:
-    return (
-        "<b>Шанс при нажатии</b>\n\n"
-        "<blockquote><i>Здесь задаётся шанс, что в ячейке, куда нажмёт игрок, окажется нужный приз "
-        "(NFT, мишка и т.д.). Бот подбирает число таких ячеек в раунде так, чтобы шанс был именно "
-        "таким. Открытые ячейки показывают реальную раскладку раунда.</i></blockquote>\n\n"
-        "<b>Выбери комбинацию:</b>"
-    )
-
-
-def ck_modes_kb():
-    kb = InlineKeyboardBuilder()
-    for mode, title in MODE_TITLES.items():
-        kb.button(text=title, callback_data=f"adm:ck:m:{mode}")
-    kb.button(text="Назад", callback_data="adm:menu")
-    kb.adjust(1)
-    return kb.as_markup()
-
-
-def ck_mode_text(mode: str) -> str:
-    cfg = settings[mode]
-    rows = []
-    for name, _ in cfg["prizes"]:
-        v = ck_value(mode, name)
-        shown = f"задан {fmt_pct(v)}" if v is not None else f"авто {fmt_pct(ck_auto(mode, name))}"
-        rows.append(f"{html.escape(name)}: {shown}")
-    body = "\n".join(rows) or "<i>В этой комбинации нет призов</i>"
-    return f"<b>Шанс при нажатии: {MODE_TITLES[mode]}</b>\n\n<blockquote>{body}</blockquote>\n\n<i>Выбери приз.</i>"
-
-
-def ck_mode_kb(mode: str):
-    kb = InlineKeyboardBuilder()
-    for i, (name, _) in enumerate(settings[mode]["prizes"]):
-        v = ck_value(mode, name)
-        shown = fmt_pct(v) if v is not None else "авто"
-        kb.button(text=f"{name[:24]}: {shown}", callback_data=f"adm:ck:p:{mode}:{i}")
-    kb.button(text="Назад", callback_data="adm:ck")
-    kb.adjust(1)
-    return kb.as_markup()
-
-
-def ck_prize_text(mode: str, name: str) -> str:
-    v = ck_value(mode, name)
-    cfg = settings[mode]
-    lines = [
-        f"<b>Сейчас:</b> {'задан ' + fmt_pct(v) if v is not None else 'авто ' + fmt_pct(ck_auto(mode, name))}",
-        f"<b>Итог с учётом остальных правил:</b> {fmt_pct(ck_effective(mode, name))}",
-        f"<b>Ячеек в раунде:</b> {cfg['cells']}",
-    ]
-    return (
-        f"<b>{html.escape(name)}</b>, {MODE_TITLES[mode]}\n\n<blockquote>" + "\n".join(lines) + "</blockquote>\n\n"
-        "<i>Шанс, что нажатая ячейка окажется с этим призом. «Авто» оставляет то количество ячеек, "
-        "которое задано в разделе комбинации. Итог может быть меньше, если у приза есть шанс попадания "
-        "в раунд или идёт отбивка (раздел «Лимиты и шанс призов»).</i>"
-    )
-
-
-def ck_prize_kb(mode: str, i: int, name: str):
-    v = ck_value(mode, name)
-    kb = InlineKeyboardBuilder()
-    kb.button(text=("• " if v is None else "") + "Авто", callback_data=f"adm:ck:s:{mode}:{i}:a")
-    for n in (0, 1, 2, 3, 5, 10, 25, 50, 75, 100):
-        kb.button(text=("• " if v is not None and abs(v - n) < 1e-9 else "") + f"{n}%", callback_data=f"adm:ck:s:{mode}:{i}:{n}")
-    kb.button(text="Своё число", callback_data=f"adm:ck:c:{mode}:{i}")
-    kb.button(text="Назад", callback_data=f"adm:ck:m:{mode}")
-    kb.adjust(1, 4, 4, 2, 1, 1)
-    return kb.as_markup()
-
-
-@dp.callback_query(F.data == "adm:ck", ADM)
-async def adm_ck(call: CallbackQuery, state: FSMContext):
-    await state.clear()
-    await safe_edit(call.message, ck_modes_text(), reply_markup=ck_modes_kb())
-    await call.answer()
-
-
-@dp.callback_query(F.data.startswith("adm:ck:"), ADM)
-async def adm_ck_nav(call: CallbackQuery, state: FSMContext):
-    parts = call.data.split(":")  # adm:ck:<действие>:<режим>[:<номер приза>[:<значение>]]
-    try:
-        action, mode = parts[2], valid_mode(parts[3])
-        if action == "m":
-            await state.clear()
-            await safe_edit(call.message, ck_mode_text(mode), reply_markup=ck_mode_kb(mode))
-            await call.answer()
-            return
-        i = int(parts[4])
-        name = settings[mode]["prizes"][i][0]
-    except (IndexError, ValueError):
-        await call.answer("Список изменился, открой заново", show_alert=True)
-        return
-    if action == "s" and len(parts) > 5:
-        val = parts[5]
-        if val == "a":
-            click_rules.get(mode, {}).pop(name, None)
-        elif val.isdigit() and 0 <= int(val) <= 100:
-            click_rules.setdefault(mode, {})[name] = float(val)
-        mark_dirty(urgent=True)
-    elif action == "c":
-        await state.update_data(ck_mode=mode, ck_name=name)
-        await state.set_state(Edit.click_value)
-        kb = InlineKeyboardBuilder()
-        kb.button(text="Отмена", callback_data=f"adm:ck:p:{mode}:{i}")
-        await safe_edit(
-            call.message,
-            f"<b>{html.escape(name)}: свой шанс</b>\n\n<blockquote><i>Отправь число от 0 до 100, можно с "
-            "десятичной частью (например 2,5).</i></blockquote>",
-            reply_markup=kb.as_markup(),
-        )
-        await call.answer()
-        return
-    await safe_edit(call.message, ck_prize_text(mode, name), reply_markup=ck_prize_kb(mode, i, name))
-    await call.answer("Сохранено" if action == "s" else None)
-
-
-@dp.message(Edit.click_value, PRIV, ADM, F.text, ~F.text.startswith("/"))
-async def ck_value_input(message: Message, state: FSMContext):
-    data = await state.get_data()
-    mode, name = data.get("ck_mode"), data.get("ck_name")
-    try:
-        x = float((message.text or "").strip().replace(",", "."))
-        assert 0 <= x <= 100
-    except Exception:
-        await message.answer("<b>Нужно число от 0 до 100</b>")
-        return
-    await state.clear()
-    if mode not in settings or name is None:
-        await message.answer("<b>Данные устарели</b>, открой раздел заново: /start")
-        return
-    click_rules.setdefault(mode, {})[name] = round(x, 2)
-    mark_dirty(urgent=True)
-    names = [n for n, _ in settings[mode]["prizes"]]
-    i = names.index(name) if name in names else 0
-    await message.answer(ck_prize_text(mode, name), reply_markup=ck_prize_kb(mode, i, name))
 
 
 # ================== НАПОМИНАНИЕ В ЧАТЕ, ЕСЛИ НИКТО НЕ КРУТИТ ==================
