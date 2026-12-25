@@ -536,6 +536,13 @@ async def find_gift(prize: str):
         found = [g for g in found if int(g.stars) <= PRICE_CAP[want]]
     if not found and want in PRIZE_FALLBACK:
         found = _match_gifts(gifts, norm_emoji(PRIZE_FALLBACK[want]), "")
+    if not found:  # ничего подходящего нет: самый дешёвый доступный подарок
+        found = [
+            g for g in gifts
+            if hasattr(g, "stars") and gift_emoji(g)
+            and not getattr(g, "sold_out", False) and not getattr(g, "auction", False)
+        ]
+        found.sort(key=lambda g: (bool(getattr(g, "limited", False)), g.stars))
     return found[0] if found else None
 
 
