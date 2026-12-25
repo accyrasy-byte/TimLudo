@@ -505,24 +505,38 @@ async def get_gifts() -> list:
     return items
 
 
-async def find_gift(prize: str):
-    """Подбирает подарок по эмодзи или слову в названии приза."""
-    low = prize.lower()
-    want = next((norm_emoji(e) for k, e in GIFT_KEYWORDS.items() if k in low), None)
+# Цена, выше которой подарок для приза не покупаем (новые мишки за 50 звёзд не выдаются)
+PRICE_CAP = {"🧸": 15}
+# Если подходящего подарка нет (или он дороже лимита), выдаём этот вместо него
+PRIZE_FALLBACK = {"🧸": "❤"}
+
+
+def _match_gifts(gifts: list, want: str, prize_text: str) -> list:
     found = []
-    for g in await get_gifts():
+    for g in gifts:
         ge = norm_emoji(gift_emoji(g))
         if not ge or not hasattr(g, "stars"):
             continue
         if getattr(g, "sold_out", False) or getattr(g, "auction", False):
             continue
-        if ge == want or ge in norm_emoji(prize):
+        if ge == want or ge in norm_emoji(prize_text):
             found.append(g)
-    if not found:
-        return None
     # сначала безлимитные, затем самые дешёвые
     found.sort(key=lambda g: (bool(getattr(g, "limited", False)), g.stars))
-    return found[0]
+    return found
+
+
+async def find_gift(prize: str):
+    """Подбирает подарок по эмодзи или слову в названии приза, с ценовым лимитом и запасным подарком."""
+    low = prize.lower()
+    want = next((norm_emoji(e) for k, e in GIFT_KEYWORDS.items() if k in low), None)
+    gifts = await get_gifts()
+    found = _match_gifts(gifts, want, prize) if want else []
+    if want in PRICE_CAP:
+        found = [g for g in found if int(g.stars) <= PRICE_CAP[want]]
+    if not found and want in PRIZE_FALLBACK:
+        found = _match_gifts(gifts, norm_emoji(PRIZE_FALLBACK[want]), "")
+    return found[0] if found else None
 
 
 async def resolve_peer(user, chat_id: int):
